@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "research-memory"
+version = "0.1.0"
+description = "Local research evidence ingestion and query system for MarketResearch"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "psycopg[binary]>=3.1.18",
+  "pypdf>=4.3.1",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=7.4",
+  "pip-audit>=2.9",
+]
+
+[project.scripts]
+research-memory = "research_memory.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+research_memory = ["py.typed"]

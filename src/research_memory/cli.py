@@ -1,0 +1,446 @@
+"""Command-line interface for Research Evidence Memory."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional
+
+from .cleaning import clean_tweet_records, load_json, write_json
+from .config import embedding_batch_size, embedding_dimensions, embedding_model
+from .db import connect, ping
+from .embeddings import OpenAIEmbeddingClient
+from .inbox import ensure_inbox_dirs, ingest_inbox
+from .migrations import apply_migrations
+from .store import (
+    create_theme,
+    embed_missing_chunks,
+    hybrid_search_documents,
+    ingest_markdown_file,
+    ingest_pdf_file,
+    ingest_tweet_file,
+    list_themes,
+    search_documents_window,
+    source_account_documents,
+    theme_documents,
+    ticker_documents,
+)
+
+
+def print_json(payload: Any) -> None:
+    print(json.dumps(payload, indent=2, default=str, ensure_ascii=False))
+
+
+def print_results(results: Iterable[Dict[str, Any]]) -> None:
+    found = False
+    for index, result in enumerate(results, start=1):
+        found = True
+        author_handle = result.get("author_handle")
+        source = result.get("source") or "unknown"
+        author = f"@{author_handle}" if author_handle else source
+        posted = result.get("posted_at") or "unknown time"
+        print(f"{index}. {author} | {posted}")
+        if result.get("title"):
+            print(f"   title: {result['title']}")
+        print(f"   reason: {result.get('reason_returned')} | directness: {result.get('directness')}")
+        if result.get("retrieval_modes"):
+            print(f"   retrieval: {', '.join(result['retrieval_modes'])}")
+        if result.get("matched"):
+            print(f"   matched: {result['matched']}")
+        if result.get("location"):
+            print(f"   location: {result['location']}")
+        if result.get("semantic_distance") is not None:
+            print(f"   semantic_distance: {result['semantic_distance']:.4f}")
+        if result.get("url"):
+            print(f"   url: {result['url']}")
+        print(f"   snippet: {result.get('snippet') or ''}")
+    if not found:
+        print("No results.")
+
+
+def add_common_result_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--limit", type=int, default=10, help="Maximum results to return.")
+    parser.add_argument("--since", help="Only include documents at or after this timestamp/date.")
+    parser.add_argument("--until", help="Only include documents at or before this timestamp/date.")
+    parser.add_argument("--json", action="store_true", help="Print JSON output.")
+
+
+def parse_datetime_arg(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    normalized = value.replace("Z", "+00:00")
+    try:
+        return datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"Invalid datetime/date: {value}. Use YYYY-MM-DD or ISO datetime."
+        ) from exc
+
+
+def cmd_migrate(_: argparse.Namespace) -> int:
+    applied = apply_migrations()
+    if applied:
+        print("Applied migrations:")
+        for version in applied:
+            print(f"- {version}")
+    else:
+        print("No migrations to apply.")
+    return 0
+
+
+def cmd_db_health(_: argparse.Namespace) -> int:
+    ok = ping()
+    print("Database OK" if ok else "Database unavailable")
+    return 0 if ok else 1
+
+
+def cmd_clean_tweets(args: argparse.Namespace) -> int:
+    input_path = Path(args.input)
+    output_path = Path(args.output)
+    payload = load_json(input_path)
+    cleaned = clean_tweet_records(payload)
+    write_json(output_path, cleaned)
+    print(f"Wrote {len(cleaned)} cleaned tweets to {output_path}")
+    return 0
+
+
+def cmd_ingest_tweets(args: argparse.Namespace) -> int:
+    input_path = Path(args.input)
+    with connect() as conn:
+        result = ingest_tweet_file(conn, input_path)
+    print_json(result.__dict__)
+    return 0
+
+
+def cmd_ingest_markdown(args: argparse.Namespace) -> int:
+    input_path = Path(args.input)
+    with connect() as conn:
+        result = ingest_markdown_file(conn, input_path)
+    print_json(result.__dict__)
+    return 0
+
+
+def cmd_ingest_pdf(args: argparse.Namespace) -> int:
+    input_path = Path(args.input)
+    with connect() as conn:
+        result = ingest_pdf_file(conn, input_path)
+    print_json(result.__dict__)
+    return 0
+
+
+def cmd_embed_chunks(args: argparse.Namespace) -> int:
+    model = args.model or embedding_model()
+    dimensions = args.dimensions or embedding_dimensions()
+    batch_size = args.batch_size or embedding_batch_size()
+    provider = OpenAIEmbeddingClient.from_env()
+    with connect() as conn:
+        result = embed_missing_chunks(
+            conn,
+            provider=provider,
+            model=model,
+            dimensions=dimensions,
+            batch_size=batch_size,
+            limit=args.limit,
+        )
+    print_json(result.__dict__)
+    return 0
+
+
+def cmd_init_dirs(args: argparse.Namespace) -> int:
+    base_dir = Path(args.base_dir)
+    ensure_inbox_dirs(base_dir)
+    print(f"Ready: {base_dir / 'inbox' / 'tweets'}")
+    print(f"Ready: {base_dir / 'inbox' / 'articles'}")
+    print(f"Ready: {base_dir / 'inbox' / 'pdfs'}")
+    print(f"Processed files: {base_dir / 'data' / 'processed' / 'tweets'}")
+    print(f"Processed files: {base_dir / 'data' / 'processed' / 'articles'}")
+    print(f"Processed files: {base_dir / 'data' / 'processed' / 'pdfs'}")
+    print(f"Failed files: {base_dir / 'data' / 'failed' / 'tweets'}")
+    print(f"Failed files: {base_dir / 'data' / 'failed' / 'articles'}")
+    print(f"Failed files: {base_dir / 'data' / 'failed' / 'pdfs'}")
+    return 0
+
+
+def cmd_ingest_inbox(args: argparse.Namespace) -> int:
+    if not args.skip_migrate:
+        apply_migrations()
+    base_dir = Path(args.base_dir)
+    with connect() as conn:
+        result = ingest_inbox(conn, base_dir)
+    payload = {
+        "files_seen": result.files_seen,
+        "files_succeeded": result.files_succeeded,
+        "files_failed": result.files_failed,
+        "results": [item.__dict__ for item in result.results],
+    }
+    if args.json:
+        print_json(payload)
+    else:
+        print(
+            "Inbox ingestion complete: "
+            f"{result.files_succeeded} processed, {result.files_failed} failed, "
+            f"{result.files_seen} seen."
+        )
+        print(f"Log: {result.log_path}")
+        if result.files_seen == 0:
+            print(f"Drop tweet JSON files into {base_dir / 'inbox' / 'tweets'}")
+            print(f"Drop Markdown articles into {base_dir / 'inbox' / 'articles'}")
+            print(f"Drop PDFs into {base_dir / 'inbox' / 'pdfs'}")
+        for item in result.results:
+            print(f"- {item.status}: {item.source_path} -> {item.destination_path}")
+            if item.status.startswith("processed"):
+                print(
+                    "  "
+                    f"documents={item.documents_seen}, inserted={item.documents_inserted}, "
+                    f"updated={item.documents_updated}, mentions={item.mentions_created}, "
+                    f"entities={item.entities_seen}"
+                )
+            elif item.error:
+                print(f"  error={item.error}")
+    return 1 if result.files_failed else 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        results = search_documents_window(
+            conn,
+            args.query,
+            limit=args.limit,
+            since=parse_datetime_arg(args.since),
+            until=parse_datetime_arg(args.until),
+        )
+    print_json(results) if args.json else print_results(results)
+    return 0
+
+
+def cmd_hybrid_search(args: argparse.Namespace) -> int:
+    model = args.model or embedding_model()
+    dimensions = args.dimensions or embedding_dimensions()
+    provider = OpenAIEmbeddingClient.from_env()
+    batch = provider.embed_texts([args.query], model=model, dimensions=dimensions)
+    with connect() as conn:
+        results = hybrid_search_documents(
+            conn,
+            args.query,
+            query_vector=batch.embeddings[0],
+            limit=args.limit,
+            since=parse_datetime_arg(args.since),
+            until=parse_datetime_arg(args.until),
+        )
+    print_json(results) if args.json else print_results(results)
+    return 0
+
+
+def cmd_source(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        results = source_account_documents(
+            conn,
+            args.handle,
+            limit=args.limit,
+            since=parse_datetime_arg(args.since),
+            until=parse_datetime_arg(args.until),
+        )
+    print_json(results) if args.json else print_results(results)
+    return 0
+
+
+def cmd_ticker(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        results = ticker_documents(
+            conn,
+            args.ticker,
+            limit=args.limit,
+            since=parse_datetime_arg(args.since),
+            until=parse_datetime_arg(args.until),
+        )
+    print_json(results) if args.json else print_results(results)
+    return 0
+
+
+def cmd_create_theme(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        theme_id = create_theme(
+            conn,
+            args.name,
+            aliases=args.alias,
+            status=args.status,
+            description=args.description,
+        )
+    print(f"Theme {theme_id}: {args.name} ({args.status})")
+    return 0
+
+
+def cmd_list_themes(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        themes = list_themes(conn)
+    if args.json:
+        print_json(themes)
+    else:
+        for theme in themes:
+            aliases = ", ".join(theme.get("aliases") or [])
+            print(f"{theme['id']}. {theme['name']} [{theme['status']}] aliases: {aliases}")
+        if not themes:
+            print("No themes.")
+    return 0
+
+
+def cmd_theme(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        results = theme_documents(
+            conn,
+            args.query,
+            limit=args.limit,
+            since=parse_datetime_arg(args.since),
+            until=parse_datetime_arg(args.until),
+        )
+    print_json(results) if args.json else print_results(results)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="research-memory",
+        description="Ingest and query local research evidence.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    migrate = sub.add_parser("migrate", help="Apply database migrations.")
+    migrate.set_defaults(func=cmd_migrate)
+
+    health = sub.add_parser("db-health", help="Check database connectivity.")
+    health.set_defaults(func=cmd_db_health)
+
+    clean = sub.add_parser("clean-tweets", help="Write a cleaned tweet JSON view.")
+    clean.add_argument("input", help="Path to the current-shape tweet JSON export.")
+    clean.add_argument(
+        "--output",
+        "-o",
+        required=True,
+        help="Output path for cleaned JSON.",
+    )
+    clean.set_defaults(func=cmd_clean_tweets)
+
+    ingest = sub.add_parser("ingest-tweets", help="Ingest current-shape tweet JSON.")
+    ingest.add_argument("input", help="Path to the current-shape tweet JSON export.")
+    ingest.set_defaults(func=cmd_ingest_tweets)
+
+    ingest_md = sub.add_parser("ingest-markdown", help="Ingest a Markdown article file.")
+    ingest_md.add_argument("input", help="Path to a Markdown article file.")
+    ingest_md.set_defaults(func=cmd_ingest_markdown)
+
+    ingest_pdf = sub.add_parser("ingest-pdf", help="Ingest a local PDF file.")
+    ingest_pdf.add_argument("input", help="Path to a PDF file.")
+    ingest_pdf.set_defaults(func=cmd_ingest_pdf)
+
+    embed = sub.add_parser("embed-chunks", help="Generate embeddings for document chunks.")
+    embed.add_argument(
+        "--limit",
+        type=int,
+        default=500,
+        help="Maximum chunks to embed in this run. Defaults to 500.",
+    )
+    embed.add_argument(
+        "--batch-size",
+        type=int,
+        help="OpenAI embedding batch size. Defaults to environment/config.",
+    )
+    embed.add_argument("--model", help="Embedding model. Defaults to environment/config.")
+    embed.add_argument(
+        "--dimensions",
+        type=int,
+        help="Embedding dimensions. Current schema expects 1536.",
+    )
+    embed.set_defaults(func=cmd_embed_chunks)
+
+    init_dirs = sub.add_parser("init-dirs", help="Create local inbox/data directories.")
+    init_dirs.add_argument(
+        "--base-dir",
+        default=".",
+        help="Research-memory project directory. Defaults to current directory.",
+    )
+    init_dirs.set_defaults(func=cmd_init_dirs)
+
+    inbox = sub.add_parser("ingest-inbox", help="Ingest supported files from local inbox folders.")
+    inbox.add_argument(
+        "--base-dir",
+        default=".",
+        help="Research-memory project directory. Defaults to current directory.",
+    )
+    inbox.add_argument(
+        "--skip-migrate",
+        action="store_true",
+        help="Do not apply migrations before ingesting.",
+    )
+    inbox.add_argument("--json", action="store_true", help="Print JSON output.")
+    inbox.set_defaults(func=cmd_ingest_inbox)
+
+    search = sub.add_parser("search", help="Search document text.")
+    search.add_argument("query", help="Search query.")
+    add_common_result_flags(search)
+    search.set_defaults(func=cmd_search)
+
+    hybrid = sub.add_parser("hybrid-search", help="Search with full-text and embeddings.")
+    hybrid.add_argument("query", help="Search query.")
+    add_common_result_flags(hybrid)
+    hybrid.add_argument("--model", help="Embedding model. Defaults to environment/config.")
+    hybrid.add_argument(
+        "--dimensions",
+        type=int,
+        help="Embedding dimensions. Current schema expects 1536.",
+    )
+    hybrid.set_defaults(func=cmd_hybrid_search)
+
+    source = sub.add_parser("source", help="Show posts from a source account.")
+    source.add_argument("handle", help="Twitter/X handle, with or without @.")
+    add_common_result_flags(source)
+    source.set_defaults(func=cmd_source)
+
+    ticker = sub.add_parser("ticker", help="Show documents mentioning a ticker cashtag.")
+    ticker.add_argument("ticker", help="Ticker, with or without $.")
+    add_common_result_flags(ticker)
+    ticker.set_defaults(func=cmd_ticker)
+
+    create = sub.add_parser("create-theme", help="Create or update a proposed/canonical theme.")
+    create.add_argument("name", help="Theme name.")
+    create.add_argument(
+        "--alias",
+        action="append",
+        default=[],
+        help="Theme alias; can be repeated.",
+    )
+    create.add_argument(
+        "--status",
+        choices=["proposed", "canonical", "parked"],
+        default="proposed",
+        help="Theme status.",
+    )
+    create.add_argument("--description", help="Optional theme description.")
+    create.set_defaults(func=cmd_create_theme)
+
+    list_cmd = sub.add_parser("list-themes", help="List themes.")
+    list_cmd.add_argument("--json", action="store_true", help="Print JSON output.")
+    list_cmd.set_defaults(func=cmd_list_themes)
+
+    theme = sub.add_parser("theme", help="Search by theme name, alias, or text.")
+    theme.add_argument("query", help="Theme name/alias or free text.")
+    add_common_result_flags(theme)
+    theme.set_defaults(func=cmd_theme)
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

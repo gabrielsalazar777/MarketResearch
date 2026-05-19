@@ -1,0 +1,20 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16-trixie
+    container_name: marketresearch-research-memory-db
+    environment:
+      POSTGRES_DB: research_memory
+      POSTGRES_USER: research_memory
+      POSTGRES_PASSWORD: research_memory
+    ports:
+      - "127.0.0.1:54329:5432"
+    volumes:
+      - research_memory_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U research_memory -d research_memory"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  research_memory_pgdata:
