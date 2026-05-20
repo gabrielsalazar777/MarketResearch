@@ -1,0 +1,248 @@
+import os
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+import psycopg
+import pytest
+from psycopg import sql
+from psycopg.rows import dict_row
+
+from research_memory.config import database_url
+from research_memory.embeddings import embedding_to_pgvector
+from research_memory.migrations import migration_files
+from research_memory.store import (
+    create_theme,
+    insert_document_quality_event,
+    mark_document_quality,
+    search_documents_window,
+    semantic_search_documents,
+    theme_documents,
+)
+
+
+@pytest.fixture
+def pg_conn():
+    url = os.environ.get("RESEARCH_MEMORY_TEST_DATABASE_URL") or database_url()
+    schema = f"rm_test_{uuid.uuid4().hex}"
+    try:
+        admin = psycopg.connect(url, row_factory=dict_row)
+    except psycopg.OperationalError as exc:
+        pytest.skip(f"Postgres integration database is unavailable: {exc}")
+
+    admin.autocommit = True
+    with admin.cursor() as cur:
+        cur.execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
+        cur.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+    admin.close()
+
+    conn = psycopg.connect(url, row_factory=dict_row)
+    conn.autocommit = False
+    with conn.cursor() as cur:
+        cur.execute(sql.SQL("SET search_path TO {}, public").format(sql.Identifier(schema)))
+        for path in migration_files():
+            cur.execute(Path(path).read_text(encoding="utf-8"))
+    conn.commit()
+
+    try:
+        yield conn
+    finally:
+        conn.close()
+        cleanup = psycopg.connect(url)
+        cleanup.autocommit = True
+        with cleanup.cursor() as cur:
+            cur.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
+        cleanup.close()
+
+
+def insert_test_document(
+    conn,
+    *,
+    text: str,
+    source_document_id: str,
+    posted_at: datetime,
+    quality_label: str | None = None,
+    embedding: list[float] | None = None,
+) -> int:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO sources (source_key, source_type, name)
+            VALUES (%s, 'test', %s)
+            RETURNING id
+            """,
+            (f"test:{source_document_id}", f"Test {source_document_id}"),
+        )
+        source_id = int(cur.fetchone()["id"])
+        cur.execute(
+            """
+            INSERT INTO documents (
+              document_type, source_id, source_document_id, title, raw_text,
+              normalized_text, posted_at, raw_payload, content_hash
+            )
+            VALUES ('tweet', %s, %s, %s, %s, %s, %s, '{}'::jsonb, %s)
+            RETURNING id
+            """,
+            (
+                source_id,
+                source_document_id,
+                f"Doc {source_document_id}",
+                text,
+                text,
+                posted_at,
+                f"hash:{source_document_id}",
+            ),
+        )
+        document_id = int(cur.fetchone()["id"])
+        if embedding is None:
+            cur.execute(
+                """
+                INSERT INTO document_chunks (document_id, chunk_index, text, token_count)
+                VALUES (%s, 0, %s, %s)
+                """,
+                (document_id, text, len(text.split())),
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO document_chunks (
+                  document_id, chunk_index, text, token_count, embedding, embedding_model
+                )
+                VALUES (%s, 0, %s, %s, %s::vector, 'test-model')
+                """,
+                (document_id, text, len(text.split()), embedding_to_pgvector(embedding)),
+            )
+
+    if quality_label:
+        insert_document_quality_event(
+            conn,
+            document_id=document_id,
+            quality_label=quality_label,
+            quality_score=-8.0 if quality_label == "noise" else 0.0,
+            scorer_kind="auto",
+            scorer_version="test",
+            reasons=[],
+            metadata={"content_hash": f"hash:{source_document_id}"},
+        )
+    conn.commit()
+    return document_id
+
+
+def current_quality_label(conn, document_id: int) -> str:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT quality_label FROM document_current_quality WHERE document_id = %s",
+            (document_id,),
+        )
+        return str(cur.fetchone()["quality_label"])
+
+
+def test_current_quality_view_prefers_human_over_auto(pg_conn):
+    document_id = insert_test_document(
+        pg_conn,
+        text="Google Cloud will supply compute to everyone except GDM LOL",
+        source_document_id="override",
+        posted_at=datetime(2026, 5, 19, tzinfo=timezone.utc),
+        quality_label="noise",
+    )
+
+    mark_document_quality(
+        pg_conn,
+        document_id=document_id,
+        quality_label="normal",
+        reason="Manual review found this useful.",
+        created_by="test",
+    )
+    insert_document_quality_event(
+        pg_conn,
+        document_id=document_id,
+        quality_label="noise",
+        quality_score=-8.0,
+        scorer_kind="auto",
+        scorer_version="newer_auto",
+        reasons=[],
+        metadata={"content_hash": "hash:override"},
+    )
+
+    assert current_quality_label(pg_conn, document_id) == "normal"
+
+    mark_document_quality(
+        pg_conn,
+        document_id=document_id,
+        quality_label="high_signal",
+        reason="Newer manual override.",
+        created_by="test",
+    )
+
+    assert current_quality_label(pg_conn, document_id) == "high_signal"
+
+
+def test_search_downranks_noise_but_does_not_hide_it(pg_conn):
+    noise_id = insert_test_document(
+        pg_conn,
+        text="alpha catalyst LOL",
+        source_document_id="noise-search",
+        posted_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        quality_label="noise",
+    )
+    normal_id = insert_test_document(
+        pg_conn,
+        text="alpha catalyst revenue increased 25 percent with sourced detail",
+        source_document_id="normal-search",
+        posted_at=datetime(2026, 5, 19, tzinfo=timezone.utc),
+        quality_label="normal",
+    )
+
+    results = search_documents_window(pg_conn, "alpha catalyst", limit=2)
+
+    assert [result["document_id"] for result in results] == [normal_id, noise_id]
+    assert results[1]["quality_label"] == "noise"
+
+
+def test_theme_excludes_noise_by_default_and_can_include_it(pg_conn):
+    noise_id = insert_test_document(
+        pg_conn,
+        text="alpha catalyst LOL",
+        source_document_id="noise-theme",
+        posted_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        quality_label="noise",
+    )
+    normal_id = insert_test_document(
+        pg_conn,
+        text="alpha catalyst revenue increased 25 percent with sourced detail",
+        source_document_id="normal-theme",
+        posted_at=datetime(2026, 5, 19, tzinfo=timezone.utc),
+        quality_label="normal",
+    )
+    create_theme(pg_conn, "Alpha Theme", aliases=["alpha catalyst"])
+
+    default_results = theme_documents(pg_conn, "Alpha Theme", limit=5)
+    include_results = theme_documents(pg_conn, "Alpha Theme", limit=5, include_noise=True)
+
+    assert [result["document_id"] for result in default_results] == [normal_id]
+    assert {result["document_id"] for result in include_results} == {normal_id, noise_id}
+
+
+def test_semantic_search_downranks_noise_with_pgvector(pg_conn):
+    query_vector = [1.0] + [0.0] * 1535
+    close_vector = [0.99, 0.1] + [0.0] * 1534
+    noise_id = insert_test_document(
+        pg_conn,
+        text="perfect vector match but low signal LOL",
+        source_document_id="noise-vector",
+        posted_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        quality_label="noise",
+        embedding=query_vector,
+    )
+    normal_id = insert_test_document(
+        pg_conn,
+        text="slightly less close vector match with sourced research detail",
+        source_document_id="normal-vector",
+        posted_at=datetime(2026, 5, 19, tzinfo=timezone.utc),
+        quality_label="normal",
+        embedding=close_vector,
+    )
+
+    results = semantic_search_documents(pg_conn, query_vector=query_vector, limit=2)
+
+    assert [result["document_id"] for result in results] == [normal_id, noise_id]

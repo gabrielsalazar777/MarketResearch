@@ -23,6 +23,13 @@ from .parsers import (
     parse_markdown_article_file,
     parse_pdf_file,
 )
+from .quality import (
+    DEFAULT_SCORER_VERSION,
+    QUALITY_SCORE_BY_LABEL,
+    quality_hybrid_multiplier,
+    score_document_quality,
+    validate_quality_label,
+)
 
 
 @dataclass(frozen=True)
@@ -44,6 +51,14 @@ class EmbeddingResult:
     total_tokens: int
     model: str
     dimensions: int
+
+
+@dataclass(frozen=True)
+class QualityScoringResult:
+    documents_seen: int
+    events_inserted: int
+    scorer_version: str
+    labels: Dict[str, int]
 
 
 def utcnow() -> datetime:
@@ -643,6 +658,163 @@ def embed_missing_chunks(
     )
 
 
+def insert_document_quality_event(
+    conn: Connection,
+    *,
+    document_id: int,
+    quality_label: str,
+    quality_score: float,
+    scorer_kind: str,
+    scorer_version: str,
+    reasons: List[Dict[str, Any]],
+    metadata: Optional[Dict[str, Any]] = None,
+    created_by: Optional[str] = None,
+) -> int:
+    label = validate_quality_label(quality_label)
+    if scorer_kind not in {"auto", "llm", "human"}:
+        raise ValueError("scorer_kind must be auto, llm, or human")
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO document_quality_events (
+              document_id, quality_label, quality_score, scorer_kind,
+              scorer_version, reasons, metadata, created_by
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
+            """,
+            (
+                document_id,
+                label,
+                quality_score,
+                scorer_kind,
+                scorer_version,
+                Jsonb(reasons),
+                Jsonb(metadata or {}),
+                created_by,
+            ),
+        )
+        row = cur.fetchone()
+    return int(row["id"])
+
+
+def documents_needing_auto_quality(
+    conn: Connection,
+    *,
+    scorer_version: str,
+    limit: int,
+    rescore: bool = False,
+) -> List[Dict[str, Any]]:
+    if limit <= 0:
+        raise ValueError("limit must be positive.")
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT d.*, count(em.id) AS mention_count
+            FROM documents d
+            LEFT JOIN entity_mentions em ON em.document_id = d.id
+            WHERE (%s OR NOT EXISTS (
+              SELECT 1
+              FROM document_quality_events q
+              WHERE q.document_id = d.id
+                AND q.scorer_kind = 'auto'
+                AND q.scorer_version = %s
+                AND q.metadata ->> 'content_hash' = d.content_hash
+            ))
+            GROUP BY d.id
+            ORDER BY d.id
+            LIMIT %s
+            """,
+            (rescore, scorer_version, limit),
+        )
+        return [dict(row) for row in cur.fetchall()]
+
+
+def score_documents_quality(
+    conn: Connection,
+    *,
+    limit: int = 1000,
+    scorer_version: str = DEFAULT_SCORER_VERSION,
+    rescore: bool = False,
+) -> QualityScoringResult:
+    documents = documents_needing_auto_quality(
+        conn,
+        scorer_version=scorer_version,
+        limit=limit,
+        rescore=rescore,
+    )
+    labels: Dict[str, int] = {}
+    inserted = 0
+    for document in documents:
+        decision = score_document_quality(
+            document,
+            mention_count=int(document.get("mention_count") or 0),
+        )
+        insert_document_quality_event(
+            conn,
+            document_id=int(document["id"]),
+            quality_label=decision.quality_label,
+            quality_score=decision.quality_score,
+            scorer_kind="auto",
+            scorer_version=scorer_version,
+            reasons=decision.reasons,
+            metadata={
+                "content_hash": document["content_hash"],
+                "positive_count": decision.positive_count,
+                "negative_count": decision.negative_count,
+            },
+        )
+        labels[decision.quality_label] = labels.get(decision.quality_label, 0) + 1
+        inserted += 1
+    conn.commit()
+    return QualityScoringResult(
+        documents_seen=len(documents),
+        events_inserted=inserted,
+        scorer_version=scorer_version,
+        labels=labels,
+    )
+
+
+def mark_document_quality(
+    conn: Connection,
+    *,
+    document_id: int,
+    quality_label: str,
+    reason: str,
+    created_by: str = "manual",
+) -> int:
+    label = validate_quality_label(quality_label)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT content_hash FROM documents WHERE id = %s",
+            (document_id,),
+        )
+        row = cur.fetchone()
+    if row is None:
+        raise ValueError(f"Document {document_id} does not exist.")
+
+    event_id = insert_document_quality_event(
+        conn,
+        document_id=document_id,
+        quality_label=label,
+        quality_score=QUALITY_SCORE_BY_LABEL[label],
+        scorer_kind="human",
+        scorer_version="manual_override_v1",
+        reasons=[
+            {
+                "rule": "manual_override",
+                "polarity": "human",
+                "weight": QUALITY_SCORE_BY_LABEL[label],
+                "detail": reason,
+            }
+        ],
+        metadata={"content_hash": row["content_hash"]},
+        created_by=created_by,
+    )
+    conn.commit()
+    return event_id
+
+
 def upsert_stock_entity(conn: Connection, ticker: str) -> int:
     ticker = normalize_ticker(ticker)
     with conn.cursor() as cur:
@@ -948,6 +1120,12 @@ def row_to_result(row: DictRow, *, reason: str, directness: str, matched: Option
         "directness": directness,
         "matched": matched,
     }
+    if values.get("quality_label") is not None:
+        result["quality_label"] = values["quality_label"]
+        result["quality_score"] = float(values["quality_score"] or 0)
+        result["quality_scorer_kind"] = values.get("quality_scorer_kind")
+        result["quality_scorer_version"] = values.get("quality_scorer_version")
+        result["quality_reasons"] = values.get("quality_reasons") or []
     if chunk_metadata:
         result["chunk_metadata"] = chunk_metadata
         if chunk_metadata.get("page_number"):
@@ -968,6 +1146,7 @@ def search_documents_window(
     limit: int = 10,
     since: Optional[datetime] = None,
     until: Optional[datetime] = None,
+    include_noise: bool = True,
 ) -> List[Dict[str, Any]]:
     pattern = f"%{normalize_text(query)}%"
     with conn.cursor() as cur:
@@ -978,10 +1157,16 @@ def search_documents_window(
                      d.*, s.name AS source_name,
                      c.text AS matched_text,
                      c.metadata AS chunk_metadata,
-                     c.chunk_index
+                     c.chunk_index,
+                     cq.quality_label,
+                     cq.quality_score,
+                     cq.scorer_kind AS quality_scorer_kind,
+                     cq.scorer_version AS quality_scorer_version,
+                     cq.reasons AS quality_reasons
               FROM documents d
               JOIN sources s ON s.id = d.source_id
               LEFT JOIN document_chunks c ON c.document_id = d.id
+              LEFT JOIN document_current_quality cq ON cq.document_id = d.id
               WHERE (
                   to_tsvector('english', coalesce(c.text, d.normalized_text, ''))
                     @@ plainto_tsquery('english', %s)
@@ -990,16 +1175,35 @@ def search_documents_window(
                 )
                 AND (%s::timestamptz IS NULL OR d.posted_at >= %s)
                 AND (%s::timestamptz IS NULL OR d.posted_at <= %s)
+                AND (%s OR coalesce(cq.quality_label, '') <> 'noise')
               ORDER BY d.id,
                        CASE WHEN coalesce(c.text, '') ILIKE %s THEN 0 ELSE 1 END,
                        c.chunk_index NULLS LAST
             )
             SELECT *
             FROM matched
-            ORDER BY posted_at DESC NULLS LAST, id DESC
+            ORDER BY
+              CASE quality_label
+                WHEN 'noise' THEN 2
+                WHEN 'low_signal' THEN 1
+                ELSE 0
+              END,
+              posted_at DESC NULLS LAST,
+              id DESC
             LIMIT %s
             """,
-            (query, pattern, pattern, since, since, until, until, pattern, limit),
+            (
+                query,
+                pattern,
+                pattern,
+                since,
+                since,
+                until,
+                until,
+                include_noise,
+                pattern,
+                limit,
+            ),
         )
         rows = cur.fetchall()
     return [
@@ -1015,6 +1219,7 @@ def semantic_search_documents(
     limit: int = 10,
     since: Optional[datetime] = None,
     until: Optional[datetime] = None,
+    include_noise: bool = True,
 ) -> List[Dict[str, Any]]:
     vector = embedding_to_pgvector(query_vector)
     with conn.cursor() as cur:
@@ -1024,7 +1229,17 @@ def semantic_search_documents(
               SELECT d.*, s.name AS source_name,
                      c.text AS matched_text,
                      c.metadata AS chunk_metadata,
+                     cq.quality_label,
+                     cq.quality_score,
+                     cq.scorer_kind AS quality_scorer_kind,
+                     cq.scorer_version AS quality_scorer_version,
+                     cq.reasons AS quality_reasons,
                      c.embedding <=> %s::vector AS vector_distance,
+                     CASE cq.quality_label
+                       WHEN 'noise' THEN 0.250
+                       WHEN 'low_signal' THEN 0.050
+                       ELSE 0.000
+                     END AS quality_distance_penalty,
                      row_number() OVER (
                        PARTITION BY d.id
                        ORDER BY c.embedding <=> %s::vector
@@ -1032,17 +1247,22 @@ def semantic_search_documents(
               FROM document_chunks c
               JOIN documents d ON d.id = c.document_id
               JOIN sources s ON s.id = d.source_id
+              LEFT JOIN document_current_quality cq ON cq.document_id = d.id
               WHERE c.embedding IS NOT NULL
                 AND (%s::timestamptz IS NULL OR d.posted_at >= %s)
                 AND (%s::timestamptz IS NULL OR d.posted_at <= %s)
+                AND (%s OR coalesce(cq.quality_label, '') <> 'noise')
             )
             SELECT *
             FROM ranked_chunks
             WHERE document_rank = 1
-            ORDER BY vector_distance ASC, posted_at DESC NULLS LAST, id DESC
+            ORDER BY
+              (vector_distance + quality_distance_penalty) ASC,
+              posted_at DESC NULLS LAST,
+              id DESC
             LIMIT %s
             """,
-            (vector, vector, since, since, until, until, limit),
+            (vector, vector, since, since, until, until, include_noise, limit),
         )
         rows = cur.fetchall()
     return [
@@ -1061,13 +1281,13 @@ def merge_hybrid_results(
 
     for index, result in enumerate(text_results, start=1):
         item = dict(result)
-        item["hybrid_score"] = 1.0 / index
+        item["hybrid_score"] = (1.0 / index) * quality_hybrid_multiplier(item.get("quality_label"))
         item["retrieval_modes"] = ["text"]
         combined[int(item["document_id"])] = item
 
     for index, result in enumerate(semantic_results, start=1):
         document_id = int(result["document_id"])
-        semantic_score = 1.0 / index
+        semantic_score = (1.0 / index) * quality_hybrid_multiplier(result.get("quality_label"))
         if document_id not in combined:
             item = dict(result)
             item["hybrid_score"] = semantic_score
@@ -1104,6 +1324,7 @@ def hybrid_search_documents(
     limit: int = 10,
     since: Optional[datetime] = None,
     until: Optional[datetime] = None,
+    include_noise: bool = True,
 ) -> List[Dict[str, Any]]:
     text_results = search_documents_window(
         conn,
@@ -1111,6 +1332,7 @@ def hybrid_search_documents(
         limit=limit * 2,
         since=since,
         until=until,
+        include_noise=include_noise,
     )
     semantic_results = semantic_search_documents(
         conn,
@@ -1118,6 +1340,7 @@ def hybrid_search_documents(
         limit=limit * 2,
         since=since,
         until=until,
+        include_noise=include_noise,
     )
     return merge_hybrid_results(text_results, semantic_results, limit=limit)
 
@@ -1134,9 +1357,15 @@ def source_account_documents(
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT d.*, s.name AS source_name
+            SELECT d.*, s.name AS source_name,
+                   cq.quality_label,
+                   cq.quality_score,
+                   cq.scorer_kind AS quality_scorer_kind,
+                   cq.scorer_version AS quality_scorer_version,
+                   cq.reasons AS quality_reasons
             FROM documents d
             JOIN sources s ON s.id = d.source_id
+            LEFT JOIN document_current_quality cq ON cq.document_id = d.id
             WHERE (
                 lower(d.author_handle) = %s
                 OR lower(s.handle) = %s
@@ -1181,10 +1410,16 @@ def ticker_documents(
               ORDER BY d.id, em.id
             )
             SELECT d.*, s.name AS source_name,
-                   matched.reason, matched.mention_text, matched.canonical_name
+                   matched.reason, matched.mention_text, matched.canonical_name,
+                   cq.quality_label,
+                   cq.quality_score,
+                   cq.scorer_kind AS quality_scorer_kind,
+                   cq.scorer_version AS quality_scorer_version,
+                   cq.reasons AS quality_reasons
             FROM matched
             JOIN documents d ON d.id = matched.matched_document_id
             JOIN sources s ON s.id = d.source_id
+            LEFT JOIN document_current_quality cq ON cq.document_id = d.id
             WHERE (%s::timestamptz IS NULL OR d.posted_at >= %s)
               AND (%s::timestamptz IS NULL OR d.posted_at <= %s)
             ORDER BY d.posted_at DESC NULLS LAST, d.id DESC
@@ -1266,6 +1501,7 @@ def theme_documents(
     limit: int = 20,
     since: Optional[datetime] = None,
     until: Optional[datetime] = None,
+    include_noise: bool = False,
 ) -> List[Dict[str, Any]]:
     with conn.cursor() as cur:
         cur.execute(
@@ -1290,6 +1526,7 @@ def theme_documents(
             limit=limit,
             since=since,
             until=until,
+            include_noise=include_noise,
         ):
             if result["document_id"] in seen:
                 continue

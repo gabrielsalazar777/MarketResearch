@@ -13,12 +13,14 @@ This project ingests research evidence into Postgres with pgvector enabled, pres
 - Parser for local Markdown articles with optional simple frontmatter.
 - Parser for local PDFs with text extraction and page-aware chunks.
 - Source timestamp derivation for Markdown/PDF files from visible dates, metadata, filenames, or unknown fallback.
+- Append-only document quality labels with deterministic v1 scoring and manual overrides.
 - Raw payload preservation.
 - Normalized searchable text.
 - Cashtag ticker entity extraction.
 - Source-account, ticker, theme/text, and general search queries.
 - Embedding generation for document chunks using OpenAI embeddings.
 - Hybrid retrieval that combines full-text search with pgvector semantic search.
+- Search/hybrid retrieval downranks low-signal/noise documents, while theme lookup excludes noise by default.
 
 ## Quick Start
 
@@ -32,12 +34,12 @@ Each person gets their own local inbox and local processed/failed folders. These
    - macOS: double-click `ingest.command`
    - Windows: double-click `ingest.cmd`
 
-The script starts the database, creates the Python environment if needed, applies migrations, ingests every `.json` file in `inbox/tweets/`, every `.md`/`.markdown` file in `inbox/articles/`, and every `.pdf` file in `inbox/pdfs/`, then moves files to:
+The script starts the database, creates the Python environment if needed, applies migrations, ingests every `.json` file in `inbox/tweets/`, every `.md`/`.markdown` file in `inbox/articles/`, and every `.pdf` file in `inbox/pdfs/`, scores document quality, then moves files to:
 
 - `data/processed/tweets/`, `data/processed/articles/`, or `data/processed/pdfs/` on success;
 - `data/failed/tweets/`, `data/failed/articles/`, or `data/failed/pdfs/` on failure, with an `.error.txt` file.
 
-If `OPENAI_KEY` or `OPENAI_API_KEY` is available, the script also embeds missing chunks after ingestion. If no key is available, ingestion still succeeds and the script prints that embeddings were skipped. Each run writes a local log under `data/logs/`.
+If `OPENAI_KEY` or `OPENAI_API_KEY` is available, the script also embeds missing chunks after ingestion and quality scoring. If no key is available, ingestion and quality scoring still succeed and the script prints that embeddings were skipped. Each run writes a local log under `data/logs/`.
 
 ### Manual CLI Flow
 
@@ -52,6 +54,7 @@ research-memory migrate
 research-memory ingest-tweets ../twitter-ListTimeline-1779110760541.json
 research-memory ingest-markdown ../insane_analyst_x_interview.md
 research-memory ingest-pdf "../optical networking.pdf"
+research-memory score-quality --limit 1000
 research-memory embed-chunks --limit 500
 research-memory ingest-inbox
 research-memory source ParadisLabs --limit 5
@@ -102,6 +105,7 @@ OPENAI_KEY=sk-...
 RESEARCH_MEMORY_EMBEDDING_MODEL=text-embedding-3-small
 RESEARCH_MEMORY_EMBEDDING_DIMENSIONS=1536
 RESEARCH_MEMORY_EMBEDDING_BATCH_SIZE=64
+RESEARCH_MEMORY_QUALITY_LIMIT=1000
 RESEARCH_MEMORY_EMBED_LIMIT=500
 ```
 
@@ -118,6 +122,9 @@ research-memory clean-tweets ../twitter-ListTimeline-1779110760541.json --output
 research-memory ingest-tweets ../twitter-ListTimeline-1779110760541.json
 research-memory ingest-markdown ../insane_analyst_x_interview.md
 research-memory ingest-pdf "../optical networking.pdf"
+research-memory score-quality --limit 1000
+research-memory score-quality --limit 1000 --rescore
+research-memory mark-quality 123 normal --reason "Human reviewed; useful context."
 research-memory embed-chunks --limit 500
 research-memory search "AI buildout"
 research-memory hybrid-search "AI optical networking bottlenecks"
@@ -125,6 +132,7 @@ research-memory source ParadisLabs
 research-memory ticker NBIS
 research-memory ticker AMD --since 2026-05-18
 research-memory theme "AI Buildout Energy"
+research-memory theme "AI Buildout Energy" --include-noise
 research-memory create-theme "AI Buildout - Energy" --alias "data center power" --status proposed
 research-memory list-themes
 ```
@@ -136,6 +144,9 @@ research-memory list-themes
 - PDFs are text-first in v1. The parser preserves PDF metadata, extracts page text with `pypdf`, and stores page numbers on chunk metadata. Scanned/image-only PDFs will need OCR later.
 - Markdown/PDF timestamps prefer visible source/header dates, then source metadata/frontmatter, then filename dates, then `unknown`.
 - Official X API ingestion should be added as a second parser adapter later.
+- Document quality is advisory and append-only. Raw documents are never deleted or rewritten by quality scoring.
+- The v1 auto scorer is intentionally conservative: it only labels `noise`, `low_signal`, or `normal`. Human `mark-quality` overrides win over auto labels.
+- Normal search and hybrid search include noisy documents by default but downrank them. Theme lookup excludes noise by default; use `--include-noise` to audit those matches.
 - Embeddings are generated explicitly with `research-memory embed-chunks`; the one-click inbox scripts call that command automatically only when an OpenAI key is available.
 - Hybrid search requires embedded chunks and an OpenAI key for query embedding.
 - Generated data and local database files are intentionally gitignored.

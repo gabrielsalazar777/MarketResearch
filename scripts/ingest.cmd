@@ -81,6 +81,13 @@ if errorlevel 1 goto fail
 research-memory ingest-inbox
 if errorlevel 1 goto fail
 
+set "QUALITY_LIMIT=%RESEARCH_MEMORY_QUALITY_LIMIT%"
+if "%QUALITY_LIMIT%"=="" set "QUALITY_LIMIT=1000"
+echo.
+echo Scoring document quality with limit %QUALITY_LIMIT%...
+research-memory score-quality --limit %QUALITY_LIMIT%
+if errorlevel 1 goto fail
+
 set "EMBED_LIMIT=%RESEARCH_MEMORY_EMBED_LIMIT%"
 if "%EMBED_LIMIT%"=="" set "EMBED_LIMIT=500"
 python -c "from research_memory.config import env_value; raise SystemExit(0 if env_value('OPENAI_API_KEY','OPENAI_KEY') else 1)" >nul 2>nul

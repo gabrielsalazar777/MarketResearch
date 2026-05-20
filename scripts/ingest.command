@@ -62,6 +62,11 @@ PY
 python -m pip install -e .
 research-memory ingest-inbox
 
+QUALITY_LIMIT="${RESEARCH_MEMORY_QUALITY_LIMIT:-1000}"
+echo ""
+echo "Scoring document quality with limit ${QUALITY_LIMIT}..."
+research-memory score-quality --limit "$QUALITY_LIMIT"
+
 EMBED_LIMIT="${RESEARCH_MEMORY_EMBED_LIMIT:-500}"
 if python - <<'PY'
 from research_memory.config import env_value

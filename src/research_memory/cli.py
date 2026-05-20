@@ -23,7 +23,9 @@ from .store import (
     ingest_pdf_file,
     ingest_tweet_file,
     list_themes,
+    mark_document_quality,
     search_documents_window,
+    score_documents_quality,
     source_account_documents,
     theme_documents,
     ticker_documents,
@@ -54,6 +56,13 @@ def print_results(results: Iterable[Dict[str, Any]]) -> None:
             print(f"   location: {result['location']}")
         if result.get("semantic_distance") is not None:
             print(f"   semantic_distance: {result['semantic_distance']:.4f}")
+        if result.get("quality_label"):
+            score = result.get("quality_score")
+            score_text = f"{score:.3f}" if isinstance(score, (int, float)) else str(score)
+            print(
+                "   quality: "
+                f"{result['quality_label']} ({score_text}, {result.get('quality_scorer_kind')})"
+            )
         if result.get("url"):
             print(f"   url: {result['url']}")
         print(f"   snippet: {result.get('snippet') or ''}")
@@ -146,6 +155,31 @@ def cmd_embed_chunks(args: argparse.Namespace) -> int:
             limit=args.limit,
         )
     print_json(result.__dict__)
+    return 0
+
+
+def cmd_score_quality(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        result = score_documents_quality(
+            conn,
+            limit=args.limit,
+            scorer_version=args.scorer_version,
+            rescore=args.rescore,
+        )
+    print_json(result.__dict__)
+    return 0
+
+
+def cmd_mark_quality(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        event_id = mark_document_quality(
+            conn,
+            document_id=args.document_id,
+            quality_label=args.label,
+            reason=args.reason,
+            created_by=args.created_by,
+        )
+    print(f"Quality event {event_id}: document {args.document_id} -> {args.label}")
     return 0
 
 
@@ -295,6 +329,7 @@ def cmd_theme(args: argparse.Namespace) -> int:
             limit=args.limit,
             since=parse_datetime_arg(args.since),
             until=parse_datetime_arg(args.until),
+            include_noise=args.include_noise,
         )
     print_json(results) if args.json else print_results(results)
     return 0
@@ -354,6 +389,44 @@ def build_parser() -> argparse.ArgumentParser:
         help="Embedding dimensions. Current schema expects 1536.",
     )
     embed.set_defaults(func=cmd_embed_chunks)
+
+    score = sub.add_parser("score-quality", help="Auto-score document quality.")
+    score.add_argument(
+        "--limit",
+        type=int,
+        default=1000,
+        help="Maximum documents to score. Defaults to 1000.",
+    )
+    score.add_argument(
+        "--scorer-version",
+        default="deterministic_quality_v1",
+        help="Auto scorer version to record.",
+    )
+    score.add_argument(
+        "--rescore",
+        action="store_true",
+        help="Append a new auto score even when this scorer version already scored the current content.",
+    )
+    score.set_defaults(func=cmd_score_quality)
+
+    mark_quality = sub.add_parser("mark-quality", help="Manually override document quality.")
+    mark_quality.add_argument("document_id", type=int, help="Document id to label.")
+    mark_quality.add_argument(
+        "label",
+        choices=["noise", "low_signal", "normal", "high_signal", "must_review"],
+        help="Quality label to apply.",
+    )
+    mark_quality.add_argument(
+        "--reason",
+        required=True,
+        help="Human-readable reason for the override.",
+    )
+    mark_quality.add_argument(
+        "--created-by",
+        default="manual",
+        help="Name/handle for the person setting the override.",
+    )
+    mark_quality.set_defaults(func=cmd_mark_quality)
 
     init_dirs = sub.add_parser("init-dirs", help="Create local inbox/data directories.")
     init_dirs.add_argument(
@@ -427,6 +500,11 @@ def build_parser() -> argparse.ArgumentParser:
     theme = sub.add_parser("theme", help="Search by theme name, alias, or text.")
     theme.add_argument("query", help="Theme name/alias or free text.")
     add_common_result_flags(theme)
+    theme.add_argument(
+        "--include-noise",
+        action="store_true",
+        help="Include documents currently labeled noise.",
+    )
     theme.set_defaults(func=cmd_theme)
 
     return parser

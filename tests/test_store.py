@@ -77,3 +77,27 @@ def test_merge_hybrid_results_combines_text_and_semantic_hits():
     assert merged[0]["retrieval_modes"] == ["text", "semantic"]
     assert merged[0]["location"] == "page 3"
     assert merged[1]["document_id"] == 2
+
+
+def test_merge_hybrid_results_downranks_noise():
+    text_results = [
+        {
+            "document_id": 1,
+            "posted_at": "2026-05-19T12:00:00+00:00",
+            "reason_returned": "text_search",
+            "directness": "direct_text",
+            "quality_label": "noise",
+        },
+        {
+            "document_id": 2,
+            "posted_at": "2026-05-19T11:00:00+00:00",
+            "reason_returned": "text_search",
+            "directness": "direct_text",
+            "quality_label": "normal",
+        },
+    ]
+
+    merged = merge_hybrid_results(text_results, [], limit=10)
+
+    assert merged[0]["document_id"] == 2
+    assert merged[1]["document_id"] == 1
