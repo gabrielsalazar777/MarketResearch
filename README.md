@@ -12,6 +12,7 @@ This project ingests research evidence into Postgres with pgvector enabled, pres
 - Parser for the current root tweet export shape.
 - Parser for local Markdown articles with optional simple frontmatter.
 - Parser for local PDFs with text extraction and page-aware chunks.
+- Source timestamp derivation for Markdown/PDF files from visible dates, metadata, filenames, or unknown fallback.
 - Raw payload preservation.
 - Normalized searchable text.
 - Cashtag ticker entity extraction.
@@ -36,7 +37,7 @@ The script starts the database, creates the Python environment if needed, applie
 - `data/processed/tweets/`, `data/processed/articles/`, or `data/processed/pdfs/` on success;
 - `data/failed/tweets/`, `data/failed/articles/`, or `data/failed/pdfs/` on failure, with an `.error.txt` file.
 
-Each run writes a local log under `data/logs/`.
+If `OPENAI_KEY` or `OPENAI_API_KEY` is available, the script also embeds missing chunks after ingestion. If no key is available, ingestion still succeeds and the script prints that embeddings were skipped. Each run writes a local log under `data/logs/`.
 
 ### Manual CLI Flow
 
@@ -101,6 +102,7 @@ OPENAI_KEY=sk-...
 RESEARCH_MEMORY_EMBEDDING_MODEL=text-embedding-3-small
 RESEARCH_MEMORY_EMBEDDING_DIMENSIONS=1536
 RESEARCH_MEMORY_EMBEDDING_BATCH_SIZE=64
+RESEARCH_MEMORY_EMBED_LIMIT=500
 ```
 
 The CLI also accepts `OPENAI_API_KEY`. The default embedding model is `text-embedding-3-small` at 1536 dimensions because the current pgvector column is `vector(1536)`.
@@ -132,8 +134,9 @@ research-memory list-themes
 - The current root tweet export shape is the v1 tweet contract.
 - Markdown articles can be loose raw Markdown. Optional frontmatter is supported for `title`, `source`, `author`, `author_handle`, `url`, and `published_at`.
 - PDFs are text-first in v1. The parser preserves PDF metadata, extracts page text with `pypdf`, and stores page numbers on chunk metadata. Scanned/image-only PDFs will need OCR later.
+- Markdown/PDF timestamps prefer visible source/header dates, then source metadata/frontmatter, then filename dates, then `unknown`.
 - Official X API ingestion should be added as a second parser adapter later.
-- Embeddings are generated explicitly with `research-memory embed-chunks`; inbox ingestion does not call the OpenAI API automatically.
+- Embeddings are generated explicitly with `research-memory embed-chunks`; the one-click inbox scripts call that command automatically only when an OpenAI key is available.
 - Hybrid search requires embedded chunks and an OpenAI key for query embedding.
 - Generated data and local database files are intentionally gitignored.
 - The database container is bound to `127.0.0.1` for local development. Docker Scout still reports upstream OS/package CVEs for the pgvector image; re-scan before any shared or production deployment.

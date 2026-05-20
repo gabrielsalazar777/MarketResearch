@@ -62,5 +62,20 @@ PY
 python -m pip install -e .
 research-memory ingest-inbox
 
+EMBED_LIMIT="${RESEARCH_MEMORY_EMBED_LIMIT:-500}"
+if python - <<'PY'
+from research_memory.config import env_value
+
+raise SystemExit(0 if env_value("OPENAI_API_KEY", "OPENAI_KEY") else 1)
+PY
+then
+  echo ""
+  echo "Embedding missing chunks with limit ${EMBED_LIMIT}..."
+  research-memory embed-chunks --limit "$EMBED_LIMIT"
+else
+  echo ""
+  echo "Skipping embeddings: no OPENAI_KEY or OPENAI_API_KEY found."
+fi
+
 echo ""
 echo "Done. Drop future tweet JSON files into inbox/tweets, Markdown articles into inbox/articles, or PDFs into inbox/pdfs and run this again."

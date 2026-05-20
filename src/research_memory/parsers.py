@@ -14,6 +14,49 @@ from pypdf import PdfReader
 
 from .cleaning import iter_records, normalize_text, strip_unsafe_text_chars
 
+MONTH_NUMBERS = {
+    "january": 1,
+    "february": 2,
+    "march": 3,
+    "april": 4,
+    "may": 5,
+    "june": 6,
+    "july": 7,
+    "august": 8,
+    "september": 9,
+    "october": 10,
+    "november": 11,
+    "december": 12,
+}
+VISIBLE_MONTH_PATTERN = "|".join(MONTH_NUMBERS)
+VISIBLE_TIMESTAMP_RE = re.compile(
+    rf"\b(?P<month>{VISIBLE_MONTH_PATTERN})\s+"
+    r"(?P<day>\d{1,2}),\s+"
+    r"(?P<year>\d{4})"
+    r"(?:\s*(?:\||,|-)?\s*"
+    r"(?P<hour>\d{1,2})"
+    r"(?::(?P<minute>\d{2}))?"
+    r"\s*(?P<ampm>am|pm)?"
+    r"\s*(?P<tz>[A-Z]{2,4})?"
+    r")?",
+    re.IGNORECASE,
+)
+FILENAME_DATE_RE = re.compile(r"\b(?P<year>20\d{2})[-_](?P<month>\d{1,2})[-_](?P<day>\d{1,2})\b")
+FILENAME_COMPACT_DATE_RE = re.compile(r"\b(?P<year>20\d{2})(?P<month>\d{2})(?P<day>\d{2})\b")
+TIMEZONE_OFFSETS = {
+    "UTC": timezone.utc,
+    "GMT": timezone.utc,
+    "HKT": timezone(timedelta(hours=8)),
+    "EST": timezone(timedelta(hours=-5)),
+    "EDT": timezone(timedelta(hours=-4)),
+    "CST": timezone(timedelta(hours=-6)),
+    "CDT": timezone(timedelta(hours=-5)),
+    "MST": timezone(timedelta(hours=-7)),
+    "MDT": timezone(timedelta(hours=-6)),
+    "PST": timezone(timedelta(hours=-8)),
+    "PDT": timezone(timedelta(hours=-7)),
+}
+
 
 @dataclass(frozen=True)
 class ParsedTweet:
@@ -77,6 +120,20 @@ class ParsedPdfDocument:
     raw_payload: Dict[str, Any]
     metadata: Dict[str, Any]
     content_hash: str
+
+
+@dataclass(frozen=True)
+class TimestampDerivation:
+    value: Optional[datetime]
+    source: str
+    raw_value: Optional[str] = None
+
+    def as_metadata(self) -> Dict[str, Optional[str]]:
+        return {
+            "source": self.source,
+            "raw_value": self.raw_value,
+            "value": self.value.isoformat() if self.value else None,
+        }
 
 
 def stable_json_hash(payload: Dict[str, Any]) -> str:
@@ -153,6 +210,96 @@ def parse_pdf_timestamp(value: Any) -> Optional[datetime]:
         return datetime(**parts, tzinfo=tzinfo)
     except ValueError:
         return None
+
+
+def make_visible_datetime(match: re.Match[str]) -> Optional[datetime]:
+    month = MONTH_NUMBERS[match.group("month").lower()]
+    day = int(match.group("day"))
+    year = int(match.group("year"))
+    hour_raw = match.group("hour")
+    minute_raw = match.group("minute")
+    ampm = (match.group("ampm") or "").lower()
+    tz_name = (match.group("tz") or "UTC").upper()
+
+    hour = int(hour_raw) if hour_raw else 0
+    minute = int(minute_raw) if minute_raw else 0
+    if ampm == "pm" and hour != 12:
+        hour += 12
+    elif ampm == "am" and hour == 12:
+        hour = 0
+
+    tzinfo = TIMEZONE_OFFSETS.get(tz_name, timezone.utc)
+    try:
+        return datetime(year, month, day, hour, minute, tzinfo=tzinfo).astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def parse_visible_source_timestamp(text: str, *, max_chars: int = 5000) -> TimestampDerivation:
+    """Find a visible source/header date in the leading source text."""
+    search_text = text[:max_chars]
+    for match in VISIBLE_TIMESTAMP_RE.finditer(search_text):
+        parsed = make_visible_datetime(match)
+        if parsed:
+            return TimestampDerivation(
+                value=parsed,
+                source="visible_text",
+                raw_value=match.group(0).strip(),
+            )
+    return TimestampDerivation(value=None, source="not_found")
+
+
+def parse_frontmatter_timestamp(frontmatter: Dict[str, str]) -> TimestampDerivation:
+    for key in ("published_at", "published", "date", "created_at"):
+        raw_value = frontmatter.get(key)
+        parsed = parse_tweet_timestamp(raw_value)
+        if parsed:
+            return TimestampDerivation(
+                value=parsed,
+                source=f"frontmatter:{key}",
+                raw_value=raw_value,
+            )
+    return TimestampDerivation(value=None, source="not_found")
+
+
+def parse_filename_timestamp(path: Path) -> TimestampDerivation:
+    match = FILENAME_COMPACT_DATE_RE.search(path.name) or FILENAME_DATE_RE.search(path.name)
+    if not match:
+        return TimestampDerivation(value=None, source="not_found")
+    try:
+        parsed = datetime(
+            int(match.group("year")),
+            int(match.group("month")),
+            int(match.group("day")),
+            tzinfo=timezone.utc,
+        )
+    except ValueError:
+        return TimestampDerivation(value=None, source="not_found")
+    return TimestampDerivation(
+        value=parsed,
+        source="filename",
+        raw_value=match.group(0),
+    )
+
+
+def parse_pdf_metadata_timestamp(pdf_metadata: Dict[str, str]) -> TimestampDerivation:
+    for key in ("CreationDate", "ModDate"):
+        raw_value = pdf_metadata.get(key)
+        parsed = parse_pdf_timestamp(raw_value)
+        if parsed:
+            return TimestampDerivation(
+                value=parsed,
+                source=f"pdf_metadata:{key}",
+                raw_value=raw_value,
+            )
+    return TimestampDerivation(value=None, source="not_found")
+
+
+def first_found_timestamp(*candidates: TimestampDerivation) -> TimestampDerivation:
+    for candidate in candidates:
+        if candidate.value:
+            return candidate
+    return TimestampDerivation(value=None, source="unknown")
 
 
 def parse_simple_frontmatter(text: str) -> tuple[Dict[str, str], str]:
@@ -287,19 +434,17 @@ def parse_markdown_article_file(path: Path) -> ParsedMarkdownArticle:
         or "Local Markdown"
     )
     url = frontmatter.get("url") or frontmatter.get("source_url")
-    published_at = (
-        parse_tweet_timestamp(
-            frontmatter.get("published_at")
-            or frontmatter.get("published")
-            or frontmatter.get("date")
-            or frontmatter.get("created_at")
-        )
+    timestamp = first_found_timestamp(
+        parse_visible_source_timestamp(body_text),
+        parse_frontmatter_timestamp(frontmatter),
+        parse_filename_timestamp(path),
     )
     source_document_id = url or f"markdown:{content_hash}"
     metadata = {
         "parser": "markdown_article_v1",
         "filename": path.name,
         "frontmatter": frontmatter,
+        "timestamp": timestamp.as_metadata(),
         "source_document_id_strategy": "url" if url else "content_hash",
     }
 
@@ -310,7 +455,7 @@ def parse_markdown_article_file(path: Path) -> ParsedMarkdownArticle:
         author_name=frontmatter.get("author"),
         author_handle=frontmatter.get("author_handle") or frontmatter.get("handle"),
         url=url,
-        published_at=published_at,
+        published_at=timestamp.value,
         raw_text=raw_text,
         body_text=body_text,
         normalized_text=normalize_text(body_text),
@@ -350,8 +495,10 @@ def parse_pdf_file(path: Path) -> ParsedPdfDocument:
     normalized_text = normalize_text(raw_text)
     title = pdf_metadata.get("Title") or title_from_filename(path)
     source_name = infer_pdf_source_name(pdf_metadata, normalized_text)
-    published_at = parse_pdf_timestamp(
-        pdf_metadata.get("CreationDate") or pdf_metadata.get("ModDate")
+    timestamp = first_found_timestamp(
+        parse_visible_source_timestamp(normalized_text),
+        parse_pdf_metadata_timestamp(pdf_metadata),
+        parse_filename_timestamp(path),
     )
     source_document_id = f"pdf:{content_hash}"
     extraction_stats = [
@@ -367,6 +514,7 @@ def parse_pdf_file(path: Path) -> ParsedPdfDocument:
         "filename": path.name,
         "page_count": len(pages),
         "pdf_metadata": pdf_metadata,
+        "timestamp": timestamp.as_metadata(),
         "source_document_id_strategy": "content_hash",
     }
 
@@ -376,7 +524,7 @@ def parse_pdf_file(path: Path) -> ParsedPdfDocument:
         source_name=source_name,
         author_name=pdf_metadata.get("Author"),
         url=None,
-        published_at=published_at,
+        published_at=timestamp.value,
         raw_text=raw_text,
         normalized_text=normalized_text,
         pages=pages,

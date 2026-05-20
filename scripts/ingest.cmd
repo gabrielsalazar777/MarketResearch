@@ -81,6 +81,19 @@ if errorlevel 1 goto fail
 research-memory ingest-inbox
 if errorlevel 1 goto fail
 
+set "EMBED_LIMIT=%RESEARCH_MEMORY_EMBED_LIMIT%"
+if "%EMBED_LIMIT%"=="" set "EMBED_LIMIT=500"
+python -c "from research_memory.config import env_value; raise SystemExit(0 if env_value('OPENAI_API_KEY','OPENAI_KEY') else 1)" >nul 2>nul
+if errorlevel 1 (
+  echo.
+  echo Skipping embeddings: no OPENAI_KEY or OPENAI_API_KEY found.
+) else (
+  echo.
+  echo Embedding missing chunks with limit %EMBED_LIMIT%...
+  research-memory embed-chunks --limit %EMBED_LIMIT%
+  if errorlevel 1 goto fail
+)
+
 echo.
 echo Done. Drop future tweet JSON files into inbox\tweets, Markdown articles into inbox\articles, or PDFs into inbox\pdfs and run this again.
 pause

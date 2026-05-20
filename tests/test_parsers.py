@@ -1,12 +1,18 @@
+from pathlib import Path
+
 from pypdf import PdfWriter
 
 from research_memory.parsers import (
     infer_pdf_source_name,
     parse_current_tweet_export,
+    parse_filename_timestamp,
+    parse_frontmatter_timestamp,
     parse_markdown_article_file,
     parse_pdf_file,
+    parse_pdf_metadata_timestamp,
     parse_pdf_timestamp,
     parse_tweet_timestamp,
+    parse_visible_source_timestamp,
 )
 
 
@@ -70,6 +76,9 @@ Discussion of $AMD and optics.
     assert article.author_name == "insane_analyst"
     assert article.url == "https://example.com/article"
     assert article.source_document_id == "https://example.com/article"
+    assert article.published_at is not None
+    assert article.published_at.isoformat() == "2026-05-18T09:20:04-04:00"
+    assert article.metadata["timestamp"]["source"] == "frontmatter:published_at"
     assert "Discussion of $AMD" in article.normalized_text
     assert article.raw_payload["raw_markdown"].startswith("---")
 
@@ -83,6 +92,66 @@ def test_parse_markdown_article_file_falls_back_to_filename_for_generic_heading(
     assert article.title == "Insane Analyst X Interview"
     assert article.source_name == "Local Markdown"
     assert article.source_document_id.startswith("markdown:")
+    assert article.published_at is None
+    assert article.metadata["timestamp"]["source"] == "unknown"
+
+
+def test_parse_markdown_article_file_uses_visible_date_before_frontmatter(tmp_path):
+    path = tmp_path / "article.md"
+    path.write_text(
+        """---
+published_at: 2026-05-18T09:20:04Z
+---
+Published April 17, 2026 | 2:11AM HKT
+
+Interview body.
+""",
+        encoding="utf-8",
+    )
+
+    article = parse_markdown_article_file(path)
+
+    assert article.published_at is not None
+    assert article.published_at.isoformat() == "2026-04-16T18:11:00+00:00"
+    assert article.metadata["timestamp"]["source"] == "visible_text"
+    assert article.metadata["timestamp"]["raw_value"] == "April 17, 2026 | 2:11AM HKT"
+
+
+def test_parse_markdown_article_file_uses_filename_date_when_needed(tmp_path):
+    path = tmp_path / "article-2026-05-18.md"
+    path.write_text("# Article\n\nInterview body.", encoding="utf-8")
+
+    article = parse_markdown_article_file(path)
+
+    assert article.published_at is not None
+    assert article.published_at.isoformat() == "2026-05-18T00:00:00+00:00"
+    assert article.metadata["timestamp"]["source"] == "filename"
+
+
+def test_parse_visible_source_timestamp_accepts_report_header_with_timezone():
+    timestamp = parse_visible_source_timestamp(
+        "EQUITY RESEARCH | April 17, 2026 | 2:11AM HKT The Goldman Sachs Group"
+    )
+
+    assert timestamp.value is not None
+    assert timestamp.value.isoformat() == "2026-04-16T18:11:00+00:00"
+    assert timestamp.raw_value == "April 17, 2026 | 2:11AM HKT"
+
+
+def test_parse_frontmatter_timestamp_accepts_iso_date():
+    timestamp = parse_frontmatter_timestamp({"date": "2026-05-18T09:20:04Z"})
+
+    assert timestamp.value is not None
+    assert timestamp.value.isoformat() == "2026-05-18T09:20:04+00:00"
+    assert timestamp.source == "frontmatter:date"
+
+
+def test_parse_filename_timestamp_accepts_undelimited_date():
+    timestamp = parse_filename_timestamp(Path("report-20260518.md"))
+
+    assert timestamp.value is not None
+    assert timestamp.value.isoformat() == "2026-05-18T00:00:00+00:00"
+    assert timestamp.raw_value == "20260518"
 
 
 def test_parse_pdf_timestamp_accepts_pdf_metadata_format():
@@ -90,6 +159,14 @@ def test_parse_pdf_timestamp_accepts_pdf_metadata_format():
 
     assert parsed is not None
     assert parsed.isoformat() == "2026-04-16T19:11:59+00:00"
+
+
+def test_parse_pdf_metadata_timestamp_reports_source_key():
+    timestamp = parse_pdf_metadata_timestamp({"CreationDate": "D:20260416191159Z"})
+
+    assert timestamp.value is not None
+    assert timestamp.value.isoformat() == "2026-04-16T19:11:59+00:00"
+    assert timestamp.source == "pdf_metadata:CreationDate"
 
 
 def test_infer_pdf_source_name_prefers_goldman_when_text_mentions_it():
@@ -119,6 +196,7 @@ def test_parse_pdf_file_preserves_metadata_for_blank_pdf(tmp_path):
     assert pdf.author_name == "Goldman Sachs"
     assert pdf.published_at is not None
     assert pdf.published_at.isoformat() == "2026-04-16T19:11:59+00:00"
+    assert pdf.metadata["timestamp"]["source"] == "pdf_metadata:CreationDate"
     assert pdf.source_document_id.startswith("pdf:")
     assert pdf.raw_payload["page_count"] == 1
     assert pdf.raw_payload["pdf_metadata"]["Title"] == "Optical Networking"
