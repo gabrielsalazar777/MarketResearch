@@ -1,106 +1,325 @@
 # Research Memory
 
-Local v1 of the Research Evidence Memory module.
+Local research evidence memory for MarketResearch.
 
-This project ingests research evidence into Postgres with pgvector enabled, preserves raw source payloads, extracts basic ticker entities from the current tweet export shape, and exposes CLI queries for AI-assisted research workflows.
+It ingests tweets, Markdown articles, PDFs, and Gmail-downloaded newsletter emails into a local Postgres + pgvector database so Gabe and AI agents can search prior evidence, ask about tickers/themes, and keep research context across days.
 
-## What Exists In V1
+This is **not** a trading bot, alert engine, or execution system. It stores and retrieves research evidence.
 
-- Docker Compose for Postgres + pgvector.
+## Fast Start For Gabe Or Gabe
+
+Each person runs their own local copy. Inbox files, processed files, logs, `.env`, virtualenvs, and the local database are intentionally gitignored.
+
+### What You Need Installed
+
+- Git.
+- Docker Desktop, running before ingestion.
+- Python 3.10 or newer. Python 3.12 is preferred.
+- Optional: an OpenAI API key if you want embeddings and hybrid semantic search.
+
+### Clone
+
+macOS:
+
+```bash
+git clone https://github.com/gabrielsalazar777/marketresearch.git
+```
+
+Windows PowerShell:
+
+```powershell
+git clone https://github.com/gabrielsalazar777/marketresearch.git
+```
+
+### Add Files To The Inbox
+
+Put source files here:
+
+- Tweets: `inbox/tweets/`
+- Markdown articles: `inbox/articles/`
+- PDFs: `inbox/pdfs/`
+- Gmail-downloaded newsletter emails: `inbox/newsletters/`
+
+Supported file types:
+
+- Tweet exports: `.json`
+- Markdown: `.md`, `.markdown`
+- PDFs: `.pdf`
+- Newsletters: `.eml`
+
+### Run One-Click Ingestion
+
+macOS:
+
+```bash
+open ingest.command
+```
+
+Or double-click `ingest.command`.
+
+Windows:
+
+```powershell
+.\ingest.cmd
+```
+
+Or double-click `ingest.cmd`.
+
+The script will:
+
+- start local Postgres + pgvector through Docker;
+- create the Python virtual environment if needed;
+- install the local package;
+- apply database migrations;
+- ingest every supported file in the inbox;
+- move successful files to `data/processed/`;
+- move failed files to `data/failed/` with an error note;
+- score document quality;
+- embed missing chunks if `OPENAI_KEY` or `OPENAI_API_KEY` is configured.
+
+### Optional OpenAI Key
+
+Create `.env` and add one line:
+
+```text
+OPENAI_KEY=sk-...
+```
+
+The `.env` file is local and gitignored. Without this key, ingestion and quality scoring still work; only embeddings and hybrid semantic search are skipped.
+
+## Quick Queries
+
+Run these from `` after ingestion.
+
+macOS:
+
+```bash
+cd research-memory
+```
+
+Windows PowerShell:
+
+```powershell
+cd research-memory
+```
+
+Search text:
+
+```bash
+research-memory search "AI optical networking" --limit 5
+```
+
+Hybrid semantic search, requires embeddings:
+
+```bash
+research-memory hybrid-search "AI data center power bottlenecks" --limit 5
+```
+
+Find a ticker:
+
+```bash
+research-memory ticker AMD --limit 10
+```
+
+Review a source account:
+
+```bash
+research-memory source ParadisLabs --limit 10
+```
+
+Search a theme:
+
+```bash
+research-memory theme "AI buildout energy" --limit 10
+```
+
+Audit noise-labeled theme matches:
+
+```bash
+research-memory theme "AI buildout energy" --include-noise --limit 10
+```
+
+## Common Manual Commands
+
+Apply migrations:
+
+```bash
+research-memory migrate
+```
+
+Check DB connection:
+
+```bash
+research-memory db-health
+```
+
+Create inbox/data directories:
+
+```bash
+research-memory init-dirs
+```
+
+Ingest everything in the inbox:
+
+```bash
+research-memory ingest-inbox
+```
+
+Score document quality:
+
+```bash
+research-memory score-quality --limit 1000
+```
+
+Embed missing chunks:
+
+```bash
+research-memory embed-chunks --limit 500
+```
+
+Manually override quality:
+
+```bash
+research-memory mark-quality 123 normal --reason "Human reviewed; useful context."
+```
+
+## Manual Setup Without One-Click
+
+Use this only when debugging or when an agent needs a precise setup path.
+
+macOS:
+
+```bash
+cd research-memory && docker compose up -d && python3 -m venv .venv && . .venv/bin/activate && python -m pip install -e . && research-memory migrate
+```
+
+Windows PowerShell:
+
+```powershell
+cd research-memory; docker compose up -d; py -3.12 -m venv .venv; .\.venv\Scripts\Activate.ps1; python -m pip install -e .; research-memory migrate
+```
+
+If PowerShell blocks venv activation, run:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+## What Exists
+
+- Local Postgres + pgvector through Docker Compose.
 - SQL migrations.
-- Python CLI for migration, tweet cleaning, tweet ingestion, and queries.
-- Parser for the current root tweet export shape.
-- Parser for local Markdown articles with optional simple frontmatter.
-- Parser for local PDFs with text extraction and page-aware chunks.
-- Parser for Gmail-downloaded `.eml` newsletters with Bloomberg v1 cleaning.
-- Source timestamp derivation for Markdown/PDF files from visible dates, metadata, filenames, or unknown fallback.
-- Append-only document quality labels with deterministic v1 scoring and manual overrides.
+- Python CLI named `research-memory`.
+- Inbox ingestion for tweets, Markdown, PDFs, and `.eml` newsletters.
+- Parser for the current tweet export JSON shape.
+- Parser for loose Markdown articles with optional simple frontmatter.
+- Parser for text-first PDFs with page-aware chunks.
+- Parser for Gmail-downloaded `.eml` newsletters.
+- Bloomberg newsletter cleaner that removes footer/subscription/tracking/opinion/game clutter from searchable text.
 - Raw payload preservation.
 - Normalized searchable text.
-- Cashtag ticker entity extraction.
-- Source-account, ticker, theme/text, and general search queries.
-- Embedding generation for document chunks using OpenAI embeddings.
-- Hybrid retrieval that combines full-text search with pgvector semantic search.
-- Search/hybrid retrieval downranks low-signal/noise documents, while theme lookup excludes noise by default.
+- Timestamp derivation for Markdown/PDF files.
+- Source-account, ticker, theme, text, and hybrid search queries.
+- Append-only quality scoring with manual overrides.
+- Optional OpenAI embeddings using `text-embedding-3-small`.
 
-## Quick Start
+## Data Model, In Plain English
 
-### One-Click Inbox Flow
+`documents` are the original evidence objects: one tweet, one article, one PDF, or one newsletter email.
 
-Each person gets their own local inbox and local processed/failed folders. These are gitignored.
+`document_chunks` are searchable slices of each document. Tweets are usually one chunk. Long articles and PDFs become multiple chunks.
 
-1. Start Docker Desktop.
-2. Drop raw tweet JSON exports into `inbox/tweets/`, Markdown articles into `inbox/articles/`, PDFs into `inbox/pdfs/`, or newsletter `.eml` files into `inbox/newsletters/`.
-3. Run the one-click script:
-   - macOS: double-click `ingest.command`
-   - Windows: double-click `ingest.cmd`
+`sources` identify where evidence came from, such as an X account, article source, PDF file, or newsletter sender.
 
-The script starts the database, creates the Python environment if needed, applies migrations, ingests every `.json` file in `inbox/tweets/`, every `.md`/`.markdown` file in `inbox/articles/`, every `.pdf` file in `inbox/pdfs/`, and every `.eml` file in `inbox/newsletters/`, scores document quality, then moves files to:
+`entities`, `entity_aliases`, and `entity_mentions` support ticker/entity lookup. Current v1 extraction is basic and should expand in the entity/alias phase.
 
-- `data/processed/tweets/`, `data/processed/articles/`, `data/processed/pdfs/`, or `data/processed/newsletters/` on success;
-- `data/failed/tweets/`, `data/failed/articles/`, `data/failed/pdfs/`, or `data/failed/newsletters/` on failure, with an `.error.txt` file.
+`themes`, `theme_aliases`, and `theme_memberships` support proposed/canonical research themes. Gabe must approve canonical themes.
 
-If `OPENAI_KEY` or `OPENAI_API_KEY` is available, the script also embeds missing chunks after ingestion and quality scoring. If no key is available, ingestion and quality scoring still succeed and the script prints that embeddings were skipped. Each run writes a local log under `data/logs/`.
+`document_quality_events` is append-only. It stores auto, LLM, or human quality labels without deleting raw evidence.
 
-### Manual CLI Flow
+`document_current_quality` is a view that chooses the current winning quality label. Human overrides win over LLM labels, LLM labels win over auto labels, and newer rows win within the same scorer kind.
 
-From this directory:
+## Quality Behavior
+
+Raw evidence is preserved even when it is noisy.
+
+The deterministic v1 scorer can label documents:
+
+- `noise`
+- `low_signal`
+- `normal`
+- `high_signal`
+- `must_review`
+
+The auto scorer currently assigns only `noise`, `low_signal`, or `normal`.
+
+Normal search and hybrid search include noisy documents by default, but downrank `noise` and `low_signal` so better evidence tends to appear first.
+
+Theme lookup excludes `noise` by default. Use `--include-noise` for audits.
+
+## Source Notes
+
+Tweets:
+
+- The current root tweet export shape is the v1 tweet contract.
+- Future official X API support should be added as a separate parser adapter.
+- Duplicate tweets are deduped by document identity.
+
+Markdown:
+
+- Loose raw Markdown is accepted.
+- Optional frontmatter fields: `title`, `source`, `author`, `author_handle`, `url`, `published_at`.
+- If no date is visible or provided, timestamp confidence is stored as unknown.
+
+PDF:
+
+- PDFs are text-first in v1.
+- PDF metadata and page numbers are preserved where available.
+- Scanned/image-only PDFs need OCR later.
+
+Newsletter emails:
+
+- V1 supports `.eml` files downloaded from Gmail.
+- Raw headers, plaintext, and HTML are preserved in `raw_payload`.
+- Searchable text is cleaned before chunking.
+- Duplicate emails are deduped by `Message-ID` when present.
+- Gmail API auto-sync is not implemented yet, but the ingestion side is ready for downloaded `.eml` files.
+
+## Local Files And Git
+
+These paths are local runtime state and should not be committed:
+
+- `.env`
+- `.venv/`
+- `inbox/`
+- `data/`
+- local Docker volume data
+
+Each clone has its own local DB. Gabe do **not** automatically share ingested data just because they share the repo.
+
+Before committing processed newsletter `.eml` files, run:
 
 ```bash
-docker compose up -d
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -e ".[dev]"
-research-memory migrate
-research-memory ingest-tweets ../twitter-ListTimeline-1779110760541.json
-research-memory ingest-markdown ../insane_analyst_x_interview.md
-research-memory ingest-pdf "../optical networking.pdf"
-research-memory ingest-newsletter "inbox/newsletters/Era of the colossal IPO.eml"
-research-memory score-quality --limit 1000
-research-memory embed-chunks --limit 500
-research-memory ingest-inbox
-research-memory source ParadisLabs --limit 5
-research-memory ticker CRWV --limit 5
-research-memory search "debt profile" --limit 5
-research-memory hybrid-search "AI optical networking bottlenecks" --limit 5
-research-memory source ParadisLabs --since 2026-05-18 --limit 10
+python3 scripts/sanitize_processed_emails.py
 ```
 
-If Docker Desktop hangs while pulling the public pgvector image because of the credential helper, use a temporary Docker config for the pull/start:
-
-```bash
-mkdir -p /tmp/marketresearch-docker-config
-printf '{"auths":{}}\n' > /tmp/marketresearch-docker-config/config.json
-DOCKER_CONFIG=/tmp/marketresearch-docker-config docker pull pgvector/pgvector:pg16-trixie
-DOCKER_CONFIG=/tmp/marketresearch-docker-config docker-compose up -d
-```
-
-If `psql` is not installed locally, use the container:
-
-```bash
-docker compose exec db psql -U research_memory -d research_memory
-```
-
-If an existing local database volume warns about a collation version mismatch after a Docker image change, refresh it with:
-
-```bash
-docker compose exec db psql -U research_memory -d research_memory -c "REINDEX DATABASE research_memory;"
-docker compose exec db psql -U research_memory -d research_memory -c "ALTER DATABASE research_memory REFRESH COLLATION VERSION;"
-```
+The sanitizer removes personal mail headers, redacts email addresses, and strips URL query/fragment tracking while keeping the email ingestable.
 
 ## Configuration
 
-The CLI reads `RESEARCH_MEMORY_DATABASE_URL` first, then `DATABASE_URL`.
+The CLI reads the database URL from:
 
-Default:
+1. `RESEARCH_MEMORY_DATABASE_URL`
+2. `DATABASE_URL`
+3. default local Docker URL
+
+Default database URL:
 
 ```text
 postgresql://research_memory:research_memory@localhost:54329/research_memory
 ```
 
-Copy `.env.example` to `.env` if you want a local override.
-
-Embedding configuration:
+Embedding config:
 
 ```text
 OPENAI_KEY=sk-...
@@ -111,47 +330,82 @@ RESEARCH_MEMORY_QUALITY_LIMIT=1000
 RESEARCH_MEMORY_EMBED_LIMIT=500
 ```
 
-The CLI also accepts `OPENAI_API_KEY`. The default embedding model is `text-embedding-3-small` at 1536 dimensions because the current pgvector column is `vector(1536)`.
+`OPENAI_API_KEY` is also accepted.
 
-## CLI
+## Troubleshooting
+
+If Docker is not running, start Docker Desktop and rerun the one-click script.
+
+If Python is missing, install Python 3.12 and rerun the one-click script.
+
+If the database is unreachable, from `` run:
 
 ```bash
-research-memory migrate
-research-memory db-health
-research-memory init-dirs
-research-memory ingest-inbox
-research-memory clean-tweets ../twitter-ListTimeline-1779110760541.json --output data/cleaned.json
-research-memory ingest-tweets ../twitter-ListTimeline-1779110760541.json
-research-memory ingest-markdown ../insane_analyst_x_interview.md
-research-memory ingest-pdf "../optical networking.pdf"
-research-memory ingest-newsletter "inbox/newsletters/Era of the colossal IPO.eml"
-research-memory score-quality --limit 1000
-research-memory score-quality --limit 1000 --rescore
-research-memory mark-quality 123 normal --reason "Human reviewed; useful context."
-research-memory embed-chunks --limit 500
-research-memory search "AI buildout"
-research-memory hybrid-search "AI optical networking bottlenecks"
-research-memory source ParadisLabs
-research-memory ticker NBIS
-research-memory ticker AMD --since 2026-05-18
-research-memory theme "AI Buildout Energy"
-research-memory theme "AI Buildout Energy" --include-noise
-research-memory create-theme "AI Buildout - Energy" --alias "data center power" --status proposed
-research-memory list-themes
+docker compose up -d
 ```
 
-## Notes
+If `psql` is not installed locally, use the container:
 
-- The current root tweet export shape is the v1 tweet contract.
-- Markdown articles can be loose raw Markdown. Optional frontmatter is supported for `title`, `source`, `author`, `author_handle`, `url`, and `published_at`.
-- PDFs are text-first in v1. The parser preserves PDF metadata, extracts page text with `pypdf`, and stores page numbers on chunk metadata. Scanned/image-only PDFs will need OCR later.
-- Newsletter emails are `.eml` files from Gmail download. V1 prefers `text/plain`, preserves headers/plain/HTML in `raw_payload`, removes Bloomberg tracking/footer/subscription/opinion/game furniture from searchable text, and dedupes by `Message-ID`.
-- Markdown/PDF timestamps prefer visible source/header dates, then source metadata/frontmatter, then filename dates, then `unknown`.
-- Official X API ingestion should be added as a second parser adapter later.
-- Document quality is advisory and append-only. Raw documents are never deleted or rewritten by quality scoring.
-- The v1 auto scorer is intentionally conservative: it only labels `noise`, `low_signal`, or `normal`. Human `mark-quality` overrides win over auto labels.
-- Normal search and hybrid search include noisy documents by default but downrank them. Theme lookup excludes noise by default; use `--include-noise` to audit those matches.
-- Embeddings are generated explicitly with `research-memory embed-chunks`; the one-click inbox scripts call that command automatically only when an OpenAI key is available.
-- Hybrid search requires embedded chunks and an OpenAI key for query embedding.
-- Generated data and local database files are intentionally gitignored.
-- The database container is bound to `127.0.0.1` for local development. Docker Scout still reports upstream OS/package CVEs for the pgvector image; re-scan before any shared or production deployment.
+```bash
+docker compose exec db psql -U research_memory -d research_memory
+```
+
+If an existing local database volume warns about collation after a Docker image change:
+
+```bash
+docker compose exec db psql -U research_memory -d research_memory -c "REINDEX DATABASE research_memory;"
+```
+
+Then:
+
+```bash
+docker compose exec db psql -U research_memory -d research_memory -c "ALTER DATABASE research_memory REFRESH COLLATION VERSION;"
+```
+
+If Docker Desktop hangs while pulling the pgvector image because of credential helper issues, macOS agents can use:
+
+```bash
+mkdir -p /tmp/marketresearch-docker-config && printf '{"auths":{}}\n' > /tmp/marketresearch-docker-config/config.json && DOCKER_CONFIG=/tmp/marketresearch-docker-config docker pull pgvector/pgvector:pg16-trixie && DOCKER_CONFIG=/tmp/marketresearch-docker-config docker compose up -d
+```
+
+## Agent Orientation
+
+Start here before changing code:
+
+- Package code: `src/research_memory/`
+- Tests: `tests/`
+- SQL migrations: `migrations/`
+- One-click macOS script: `ingest.command`
+- One-click Windows script: `ingest.cmd`
+- Docker service: `docker-compose.yml`
+- Planning docs: `agents/`
+
+Important implementation boundaries:
+
+- Keep source-specific parsing isolated in parser/ingestion code so future X API and Gmail API adapters can be added without reshaping the DB.
+- Preserve raw payloads; clean only the normalized/searchable text.
+- Before committing `data/processed/newsletters/*.eml`, run `python3 scripts/sanitize_processed_emails.py` from the repo root, or `py -3 scripts\sanitize_processed_emails.py` on Windows.
+- Do not infer Gabe's live research opinions into saved theses automatically.
+- Canonical themes require Gabe approval.
+- Quality labels are retrieval policy, not deletion policy.
+- Keep local data, secrets, and runtime folders gitignored.
+
+After code changes, update `agents/summary.md` and the top of `agents/changelog.md`, then run the relevant tests.
+
+Useful validation commands:
+
+```bash
+python -m pytest
+```
+
+```bash
+python -m pip install -e ".[dev]"
+```
+
+```bash
+python -m pip_audit
+```
+
+```bash
+git diff --check
+```
