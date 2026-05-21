@@ -9,12 +9,15 @@ def test_ensure_inbox_dirs_creates_local_staging_tree(tmp_path: Path):
     assert (tmp_path / "inbox" / "tweets").is_dir()
     assert (tmp_path / "inbox" / "articles").is_dir()
     assert (tmp_path / "inbox" / "pdfs").is_dir()
+    assert (tmp_path / "inbox" / "newsletters").is_dir()
     assert (tmp_path / "data" / "processed" / "tweets").is_dir()
     assert (tmp_path / "data" / "processed" / "articles").is_dir()
     assert (tmp_path / "data" / "processed" / "pdfs").is_dir()
+    assert (tmp_path / "data" / "processed" / "newsletters").is_dir()
     assert (tmp_path / "data" / "failed" / "tweets").is_dir()
     assert (tmp_path / "data" / "failed" / "articles").is_dir()
     assert (tmp_path / "data" / "failed" / "pdfs").is_dir()
+    assert (tmp_path / "data" / "failed" / "newsletters").is_dir()
     assert (tmp_path / "data" / "logs").is_dir()
 
 

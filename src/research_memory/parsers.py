@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email import policy
+from email.parser import BytesParser
+from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 from pypdf import PdfReader
 
-from .cleaning import iter_records, normalize_text, strip_unsafe_text_chars
+from .cleaning import ZERO_WIDTH_RE, iter_records, normalize_text, strip_unsafe_text_chars
 
 MONTH_NUMBERS = {
     "january": 1,
@@ -43,6 +48,20 @@ VISIBLE_TIMESTAMP_RE = re.compile(
 )
 FILENAME_DATE_RE = re.compile(r"\b(?P<year>20\d{2})[-_](?P<month>\d{1,2})[-_](?P<day>\d{1,2})\b")
 FILENAME_COMPACT_DATE_RE = re.compile(r"\b(?P<year>20\d{2})(?P<month>\d{2})(?P<day>\d{2})\b")
+EMAIL_LINK_RE = re.compile(r"<(?:https?://|mailto:)[^>]+>", re.IGNORECASE)
+HTML_TAG_RE = re.compile(r"<[^>]+>")
+SIGN_UP_INLINE_RE = re.compile(
+    r"\b(sign up now|if you(?:'|’)re not already on the list)\b.*$",
+    re.IGNORECASE,
+)
+YOUR_WATCHLIST_RE = re.compile(r"\byour\s+watchlist\b", re.IGNORECASE)
+FOOTER_START_RE = re.compile(
+    r"^(more from bloomberg|enjoying .+ you might also like:|we(?:'|’)re improving "
+    r"your newsletter experience|follow us|you received this message|unsubscribe|"
+    r"bloomberg\.com\b|contact us\b|bloomberg l\.p\.|731 lexington avenue|"
+    r"new york, ny 10022|talk to us|please share your thoughts)",
+    re.IGNORECASE,
+)
 TIMEZONE_OFFSETS = {
     "UTC": timezone.utc,
     "GMT": timezone.utc,
@@ -55,6 +74,29 @@ TIMEZONE_OFFSETS = {
     "MDT": timezone(timedelta(hours=-6)),
     "PST": timezone(timedelta(hours=-8)),
     "PDT": timezone(timedelta(hours=-7)),
+}
+OPINION_SECTION_HEADINGS = {"Bloomberg Opinion", "Opinion", "More Opinions"}
+OPINION_RESUME_HEADINGS = {
+    "In other AI news",
+    "China",
+    "For Your Commute",
+    "What You’ll Need to Know Tomorrow",
+    "What You'll Need to Know Tomorrow",
+    "Before You Go",
+    "One number to start your day",
+    "What else we’re reading",
+    "What else we're reading",
+    "A Couple More",
+}
+JUNK_SECTION_HEADINGS = {"Play Alphadots!"}
+JUNK_RESUME_HEADINGS = {
+    "Before You Go",
+    "One number to start your day",
+    "What else we’re reading",
+    "What else we're reading",
+    "A Couple More",
+    "More From Bloomberg",
+    "More from Bloomberg",
 }
 
 
@@ -117,6 +159,26 @@ class ParsedPdfDocument:
     raw_text: str
     normalized_text: str
     pages: List[ParsedPdfPage]
+    raw_payload: Dict[str, Any]
+    metadata: Dict[str, Any]
+    content_hash: str
+
+
+@dataclass(frozen=True)
+class ParsedNewsletterEmail:
+    """Normalized representation of a local .eml newsletter export."""
+
+    source_document_id: str
+    title: str
+    source_name: str
+    sender_name: Optional[str]
+    sender_email: Optional[str]
+    newsletter_name: Optional[str]
+    url: Optional[str]
+    published_at: Optional[datetime]
+    raw_text: str
+    body_text: str
+    normalized_text: str
     raw_payload: Dict[str, Any]
     metadata: Dict[str, Any]
     content_hash: str
@@ -300,6 +362,149 @@ def first_found_timestamp(*candidates: TimestampDerivation) -> TimestampDerivati
         if candidate.value:
             return candidate
     return TimestampDerivation(value=None, source="unknown")
+
+
+def parse_email_timestamp(value: Any) -> TimestampDerivation:
+    if not value or not isinstance(value, str):
+        return TimestampDerivation(value=None, source="not_found")
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return TimestampDerivation(value=None, source="not_found", raw_value=value)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return TimestampDerivation(
+        value=parsed.astimezone(timezone.utc),
+        source="email_header:date",
+        raw_value=value,
+    )
+
+
+def extract_email_part(message: Any, content_type: str) -> str:
+    if message.get_content_type() == content_type and not message.is_multipart():
+        return strip_unsafe_text_chars(message.get_content())
+    for part in message.walk():
+        if part.is_multipart() or part.get_content_type() != content_type:
+            continue
+        return strip_unsafe_text_chars(part.get_content())
+    return ""
+
+
+def html_to_text(value: str) -> str:
+    text = re.sub(r"(?i)<br\s*/?>", "\n", value or "")
+    text = re.sub(r"(?i)</p\s*>", "\n\n", text)
+    text = HTML_TAG_RE.sub(" ", text)
+    return strip_unsafe_text_chars(html.unescape(text))
+
+
+def infer_newsletter_name(subject: str, plain_text: str) -> str:
+    if ":" in subject:
+        prefix = subject.split(":", 1)[0].strip()
+        if prefix:
+            return prefix
+    for line in plain_text.splitlines()[:20]:
+        candidate = normalize_text(line).replace("Bloomberg ", "").strip()
+        if "Briefing Americas" in candidate:
+            return candidate
+    return "Bloomberg Newsletter"
+
+
+def first_bloomberg_newsletter_url(text: str) -> Optional[str]:
+    for match in re.finditer(r"<(https://www\.bloomberg\.com/news/newsletters/[^>]+)>", text):
+        url = urlsplit(match.group(1))
+        return urlunsplit((url.scheme, url.netloc, url.path, "", ""))
+    return None
+
+
+def strip_newsletter_links(line: str) -> str:
+    text = EMAIL_LINK_RE.sub("", line)
+    text = SIGN_UP_INLINE_RE.sub("", text)
+    text = YOUR_WATCHLIST_RE.sub("", text)
+    text = re.sub(r"\s+([.,;:])", r"\1", text)
+    return normalize_text(text)
+
+
+def is_noise_newsletter_line(line: str) -> bool:
+    lowered = line.lower()
+    return (
+        line in {"<>", ".", "|"}
+        or line == "Read in browser"
+        or line == "Read more"
+        or line == "Play now!"
+        or line.lower() == "watchlist"
+        or lowered.startswith("market data as of ")
+        or lowered.startswith("welcome to bloomberg")
+        or "if you’re not already on the list" in lowered
+        or "if you're not already on the list" in lowered
+        or bool(re.fullmatch(r"<[^>]+>", line))
+    )
+
+
+def clean_newsletter_plain_text(raw_text: str) -> tuple[str, Dict[str, Any]]:
+    """Remove recurring newsletter furniture from a plaintext email body."""
+    kept: List[str] = []
+    removed_sections: List[Dict[str, Any]] = []
+    skip_mode: Optional[str] = None
+    raw_lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    removed_lines = 0
+    footer_truncated_at: Optional[str] = None
+
+    for index, raw_line in enumerate(raw_lines):
+        line = ZERO_WIDTH_RE.sub("", strip_unsafe_text_chars(raw_line)).strip()
+        if not line:
+            continue
+
+        if skip_mode == "intro":
+            removed_lines += 1
+            if "on the list" in line.lower():
+                skip_mode = None
+            continue
+        if skip_mode == "opinion" and line not in OPINION_RESUME_HEADINGS:
+            removed_lines += 1
+            continue
+        if skip_mode == "junk" and line not in JUNK_RESUME_HEADINGS:
+            removed_lines += 1
+            continue
+        skip_mode = None
+
+        if FOOTER_START_RE.match(line):
+            footer_truncated_at = line
+            removed_lines += len(raw_lines) - index
+            break
+        if line.lower().startswith("welcome to bloomberg"):
+            skip_mode = "intro"
+            removed_sections.append({"section": line, "reason": "newsletter_intro"})
+            removed_lines += 1
+            continue
+        if line in OPINION_SECTION_HEADINGS:
+            skip_mode = "opinion"
+            removed_sections.append({"section": line, "reason": "opinion"})
+            removed_lines += 1
+            continue
+        if line in JUNK_SECTION_HEADINGS:
+            skip_mode = "junk"
+            removed_sections.append({"section": line, "reason": "newsletter_junk"})
+            removed_lines += 1
+            continue
+        if is_noise_newsletter_line(line):
+            removed_lines += 1
+            continue
+
+        cleaned_line = strip_newsletter_links(line)
+        if not cleaned_line or is_noise_newsletter_line(cleaned_line):
+            removed_lines += 1
+            continue
+        kept.append(cleaned_line)
+
+    cleaned_text = "\n".join(kept).strip()
+    metadata = {
+        "raw_line_count": len(raw_lines),
+        "kept_line_count": len(kept),
+        "removed_line_count": removed_lines,
+        "removed_sections": removed_sections,
+        "footer_truncated_at": footer_truncated_at,
+    }
+    return cleaned_text, metadata
 
 
 def parse_simple_frontmatter(text: str) -> tuple[Dict[str, str], str]:
@@ -535,6 +740,60 @@ def parse_pdf_file(path: Path) -> ParsedPdfDocument:
             "page_count": len(pages),
             "pdf_metadata": pdf_metadata,
             "extraction_stats": extraction_stats,
+        },
+        metadata=metadata,
+        content_hash=content_hash,
+    )
+
+
+def parse_newsletter_email_file(path: Path) -> ParsedNewsletterEmail:
+    """Parse a Gmail-downloaded .eml newsletter export."""
+    raw_bytes = path.read_bytes()
+    content_hash = hashlib.sha256(raw_bytes).hexdigest()
+    message = BytesParser(policy=policy.default).parsebytes(raw_bytes)
+    headers = {key: str(value) for key, value in message.items()}
+    subject = str(message.get("subject") or title_from_filename(path))
+    sender_name, sender_email = parseaddr(str(message.get("from") or ""))
+    plain_text = extract_email_part(message, "text/plain")
+    html_text = extract_email_part(message, "text/html")
+    raw_text = plain_text or html_to_text(html_text)
+    body_text, cleaning_metadata = clean_newsletter_plain_text(raw_text)
+    timestamp = parse_email_timestamp(message.get("date"))
+    message_id = str(message.get("message-id") or "").strip()
+    source_document_id = message_id or f"newsletter_email:{content_hash}"
+    newsletter_name = infer_newsletter_name(subject, raw_text)
+    url = first_bloomberg_newsletter_url(raw_text)
+    source_name = newsletter_name or sender_name or sender_email or "Email Newsletter"
+    metadata = {
+        "parser": "newsletter_email_v1",
+        "filename": path.name,
+        "message_id": message_id or None,
+        "sender_email": sender_email or None,
+        "newsletter_name": newsletter_name,
+        "timestamp": timestamp.as_metadata(),
+        "cleaning": cleaning_metadata,
+        "source_document_id_strategy": "message_id" if message_id else "content_hash",
+    }
+
+    return ParsedNewsletterEmail(
+        source_document_id=source_document_id,
+        title=subject,
+        source_name=source_name,
+        sender_name=sender_name or None,
+        sender_email=sender_email or None,
+        newsletter_name=newsletter_name,
+        url=url,
+        published_at=timestamp.value,
+        raw_text=raw_text,
+        body_text=body_text,
+        normalized_text=normalize_text(body_text),
+        raw_payload={
+            "format": "eml",
+            "filename": path.name,
+            "sha256": content_hash,
+            "headers": headers,
+            "raw_plain_text": plain_text,
+            "raw_html": html_text,
         },
         metadata=metadata,
         content_hash=content_hash,

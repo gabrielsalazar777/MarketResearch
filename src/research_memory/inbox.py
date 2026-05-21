@@ -12,7 +12,13 @@ from typing import List
 
 from psycopg import Connection
 
-from .store import IngestionResult, ingest_markdown_file, ingest_pdf_file, ingest_tweet_file
+from .store import (
+    IngestionResult,
+    ingest_markdown_file,
+    ingest_newsletter_email_file,
+    ingest_pdf_file,
+    ingest_tweet_file,
+)
 
 
 @dataclass(frozen=True)
@@ -41,12 +47,15 @@ def ensure_inbox_dirs(base_dir: Path) -> None:
     (base_dir / "inbox" / "tweets").mkdir(parents=True, exist_ok=True)
     (base_dir / "inbox" / "articles").mkdir(parents=True, exist_ok=True)
     (base_dir / "inbox" / "pdfs").mkdir(parents=True, exist_ok=True)
+    (base_dir / "inbox" / "newsletters").mkdir(parents=True, exist_ok=True)
     (base_dir / "data" / "processed" / "tweets").mkdir(parents=True, exist_ok=True)
     (base_dir / "data" / "processed" / "articles").mkdir(parents=True, exist_ok=True)
     (base_dir / "data" / "processed" / "pdfs").mkdir(parents=True, exist_ok=True)
+    (base_dir / "data" / "processed" / "newsletters").mkdir(parents=True, exist_ok=True)
     (base_dir / "data" / "failed" / "tweets").mkdir(parents=True, exist_ok=True)
     (base_dir / "data" / "failed" / "articles").mkdir(parents=True, exist_ok=True)
     (base_dir / "data" / "failed" / "pdfs").mkdir(parents=True, exist_ok=True)
+    (base_dir / "data" / "failed" / "newsletters").mkdir(parents=True, exist_ok=True)
     (base_dir / "data" / "logs").mkdir(parents=True, exist_ok=True)
 
 
@@ -76,6 +85,7 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
     tweet_inbox_dir = base_dir / "inbox" / "tweets"
     article_inbox_dir = base_dir / "inbox" / "articles"
     pdf_inbox_dir = base_dir / "inbox" / "pdfs"
+    newsletter_inbox_dir = base_dir / "inbox" / "newsletters"
     logs_dir = base_dir / "data" / "logs"
     files = []
     files.extend(
@@ -117,6 +127,16 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
             ingest_pdf_file,
         )
         for source in sorted(pdf_inbox_dir.glob("*.pdf"))
+    )
+    files.extend(
+        (
+            source,
+            "newsletter_email",
+            base_dir / "data" / "processed" / "newsletters",
+            base_dir / "data" / "failed" / "newsletters",
+            ingest_newsletter_email_file,
+        )
+        for source in sorted(newsletter_inbox_dir.glob("*.eml"))
     )
     results: List[InboxFileResult] = []
     run_stamp = datetime.now().strftime("%Y%m%d-%H%M%S")

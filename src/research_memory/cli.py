@@ -20,6 +20,7 @@ from .store import (
     embed_missing_chunks,
     hybrid_search_documents,
     ingest_markdown_file,
+    ingest_newsletter_email_file,
     ingest_pdf_file,
     ingest_tweet_file,
     list_themes,
@@ -140,6 +141,14 @@ def cmd_ingest_pdf(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ingest_newsletter(args: argparse.Namespace) -> int:
+    input_path = Path(args.input)
+    with connect() as conn:
+        result = ingest_newsletter_email_file(conn, input_path)
+    print_json(result.__dict__)
+    return 0
+
+
 def cmd_embed_chunks(args: argparse.Namespace) -> int:
     model = args.model or embedding_model()
     dimensions = args.dimensions or embedding_dimensions()
@@ -189,12 +198,15 @@ def cmd_init_dirs(args: argparse.Namespace) -> int:
     print(f"Ready: {base_dir / 'inbox' / 'tweets'}")
     print(f"Ready: {base_dir / 'inbox' / 'articles'}")
     print(f"Ready: {base_dir / 'inbox' / 'pdfs'}")
+    print(f"Ready: {base_dir / 'inbox' / 'newsletters'}")
     print(f"Processed files: {base_dir / 'data' / 'processed' / 'tweets'}")
     print(f"Processed files: {base_dir / 'data' / 'processed' / 'articles'}")
     print(f"Processed files: {base_dir / 'data' / 'processed' / 'pdfs'}")
+    print(f"Processed files: {base_dir / 'data' / 'processed' / 'newsletters'}")
     print(f"Failed files: {base_dir / 'data' / 'failed' / 'tweets'}")
     print(f"Failed files: {base_dir / 'data' / 'failed' / 'articles'}")
     print(f"Failed files: {base_dir / 'data' / 'failed' / 'pdfs'}")
+    print(f"Failed files: {base_dir / 'data' / 'failed' / 'newsletters'}")
     return 0
 
 
@@ -223,6 +235,7 @@ def cmd_ingest_inbox(args: argparse.Namespace) -> int:
             print(f"Drop tweet JSON files into {base_dir / 'inbox' / 'tweets'}")
             print(f"Drop Markdown articles into {base_dir / 'inbox' / 'articles'}")
             print(f"Drop PDFs into {base_dir / 'inbox' / 'pdfs'}")
+            print(f"Drop newsletter .eml files into {base_dir / 'inbox' / 'newsletters'}")
         for item in result.results:
             print(f"- {item.status}: {item.source_path} -> {item.destination_path}")
             if item.status.startswith("processed"):
@@ -369,6 +382,13 @@ def build_parser() -> argparse.ArgumentParser:
     ingest_pdf = sub.add_parser("ingest-pdf", help="Ingest a local PDF file.")
     ingest_pdf.add_argument("input", help="Path to a PDF file.")
     ingest_pdf.set_defaults(func=cmd_ingest_pdf)
+
+    ingest_newsletter = sub.add_parser(
+        "ingest-newsletter",
+        help="Ingest a local .eml newsletter file.",
+    )
+    ingest_newsletter.add_argument("input", help="Path to a .eml newsletter file.")
+    ingest_newsletter.set_defaults(func=cmd_ingest_newsletter)
 
     embed = sub.add_parser("embed-chunks", help="Generate embeddings for document chunks.")
     embed.add_argument(

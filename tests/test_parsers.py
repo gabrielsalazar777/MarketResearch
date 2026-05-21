@@ -1,13 +1,16 @@
 from pathlib import Path
+from email.message import EmailMessage
 
 from pypdf import PdfWriter
 
 from research_memory.parsers import (
+    clean_newsletter_plain_text,
     infer_pdf_source_name,
     parse_current_tweet_export,
     parse_filename_timestamp,
     parse_frontmatter_timestamp,
     parse_markdown_article_file,
+    parse_newsletter_email_file,
     parse_pdf_file,
     parse_pdf_metadata_timestamp,
     parse_pdf_timestamp,
@@ -126,6 +129,80 @@ def test_parse_markdown_article_file_uses_filename_date_when_needed(tmp_path):
     assert article.published_at is not None
     assert article.published_at.isoformat() == "2026-05-18T00:00:00+00:00"
     assert article.metadata["timestamp"]["source"] == "filename"
+
+
+def test_clean_newsletter_plain_text_removes_bloomberg_furniture_and_opinion():
+    cleaned, metadata = clean_newsletter_plain_text(
+        "\n".join(
+            [
+                "Read in browser",
+                "<https://example.com/browser>",
+                "Main factual lead about $NVDA and AI infrastructure.",
+                "Bloomberg Opinion",
+                "This is a columnist view that should not be searchable.",
+                "<https://www.bloomberg.com/opinion/articles/example>",
+                "In other AI news",
+                "OpenAI committed $300 million to a Singapore lab.",
+                "Play Alphadots!",
+                "Our daily word puzzle with a plot twist.",
+                "One number to start your day",
+                "$129 million",
+                "More From Bloomberg",
+                "Enjoying this newsletter? You might also like another one.",
+                "Contact Us <https://www.bloomberg.com/help/>Bloomberg L.P.",
+                "731 Lexington Avenue",
+            ]
+        )
+    )
+
+    assert "Main factual lead" in cleaned
+    assert "In other AI news" in cleaned
+    assert "$129 million" in cleaned
+    assert "columnist view" not in cleaned
+    assert "Read in browser" not in cleaned
+    assert "Play Alphadots" not in cleaned
+    assert "More From Bloomberg" not in cleaned
+    assert "731 Lexington" not in cleaned
+    assert metadata["removed_sections"][0]["reason"] == "opinion"
+
+
+def test_parse_newsletter_email_file_uses_email_headers_and_clean_body(tmp_path):
+    path = tmp_path / "sample.eml"
+    message = EmailMessage()
+    message["Subject"] = "Markets Daily: Nvidia and the red-hot chip rally"
+    message["From"] = "Bloomberg <noreply@news.bloomberg.com>"
+    message["Date"] = "Wed, 20 May 2026 10:04:10 +0000"
+    message["Message-ID"] = "<sample-newsletter@example.com>"
+    message.set_content(
+        """Tech Bulls Are Looking to Nvidia for Stocks Revival
+Read in browser
+<https://www.bloomberg.com/news/newsletters/2026-05-20/tech-bulls>
+Bloomberg Opinion
+This opinion item should be removed.
+One number to start your day
+$129 million
+More From Bloomberg
+Unsubscribe
+Bloomberg L.P.
+731 Lexington Avenue
+"""
+    )
+    path.write_bytes(message.as_bytes())
+
+    newsletter = parse_newsletter_email_file(path)
+
+    assert newsletter.source_document_id == "<sample-newsletter@example.com>"
+    assert newsletter.title == "Markets Daily: Nvidia and the red-hot chip rally"
+    assert newsletter.newsletter_name == "Markets Daily"
+    assert newsletter.sender_email == "noreply@news.bloomberg.com"
+    assert newsletter.published_at is not None
+    assert newsletter.published_at.isoformat() == "2026-05-20T10:04:10+00:00"
+    assert newsletter.url == "https://www.bloomberg.com/news/newsletters/2026-05-20/tech-bulls"
+    assert "Tech Bulls" in newsletter.body_text
+    assert "$129 million" in newsletter.body_text
+    assert "opinion item" not in newsletter.body_text
+    assert "Unsubscribe" not in newsletter.body_text
+    assert newsletter.raw_payload["headers"]["Subject"].startswith("Markets Daily")
 
 
 def test_parse_visible_source_timestamp_accepts_report_header_with_timezone():

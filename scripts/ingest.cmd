@@ -42,12 +42,15 @@ if "%PYTHON_CMD%"=="" (
 if not exist "inbox\tweets" mkdir "inbox\tweets"
 if not exist "inbox\articles" mkdir "inbox\articles"
 if not exist "inbox\pdfs" mkdir "inbox\pdfs"
+if not exist "inbox\newsletters" mkdir "inbox\newsletters"
 if not exist "data\processed\tweets" mkdir "data\processed\tweets"
 if not exist "data\processed\articles" mkdir "data\processed\articles"
 if not exist "data\processed\pdfs" mkdir "data\processed\pdfs"
+if not exist "data\processed\newsletters" mkdir "data\processed\newsletters"
 if not exist "data\failed\tweets" mkdir "data\failed\tweets"
 if not exist "data\failed\articles" mkdir "data\failed\articles"
 if not exist "data\failed\pdfs" mkdir "data\failed\pdfs"
+if not exist "data\failed\newsletters" mkdir "data\failed\newsletters"
 
 where docker-compose >nul 2>nul
 if errorlevel 1 (
@@ -102,7 +105,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo Done. Drop future tweet JSON files into inbox\tweets, Markdown articles into inbox\articles, or PDFs into inbox\pdfs and run this again.
+echo Done. Drop future tweet JSON files into inbox\tweets, Markdown articles into inbox\articles, PDFs into inbox\pdfs, or newsletter .eml files into inbox\newsletters and run this again.
 pause
 exit /b 0
 

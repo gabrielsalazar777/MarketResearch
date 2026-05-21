@@ -12,6 +12,7 @@ This project ingests research evidence into Postgres with pgvector enabled, pres
 - Parser for the current root tweet export shape.
 - Parser for local Markdown articles with optional simple frontmatter.
 - Parser for local PDFs with text extraction and page-aware chunks.
+- Parser for Gmail-downloaded `.eml` newsletters with Bloomberg v1 cleaning.
 - Source timestamp derivation for Markdown/PDF files from visible dates, metadata, filenames, or unknown fallback.
 - Append-only document quality labels with deterministic v1 scoring and manual overrides.
 - Raw payload preservation.
@@ -29,15 +30,15 @@ This project ingests research evidence into Postgres with pgvector enabled, pres
 Each person gets their own local inbox and local processed/failed folders. These are gitignored.
 
 1. Start Docker Desktop.
-2. Drop raw tweet JSON exports into `inbox/tweets/`, Markdown articles into `inbox/articles/`, or PDFs into `inbox/pdfs/`.
+2. Drop raw tweet JSON exports into `inbox/tweets/`, Markdown articles into `inbox/articles/`, PDFs into `inbox/pdfs/`, or newsletter `.eml` files into `inbox/newsletters/`.
 3. Run the one-click script:
    - macOS: double-click `ingest.command`
    - Windows: double-click `ingest.cmd`
 
-The script starts the database, creates the Python environment if needed, applies migrations, ingests every `.json` file in `inbox/tweets/`, every `.md`/`.markdown` file in `inbox/articles/`, and every `.pdf` file in `inbox/pdfs/`, scores document quality, then moves files to:
+The script starts the database, creates the Python environment if needed, applies migrations, ingests every `.json` file in `inbox/tweets/`, every `.md`/`.markdown` file in `inbox/articles/`, every `.pdf` file in `inbox/pdfs/`, and every `.eml` file in `inbox/newsletters/`, scores document quality, then moves files to:
 
-- `data/processed/tweets/`, `data/processed/articles/`, or `data/processed/pdfs/` on success;
-- `data/failed/tweets/`, `data/failed/articles/`, or `data/failed/pdfs/` on failure, with an `.error.txt` file.
+- `data/processed/tweets/`, `data/processed/articles/`, `data/processed/pdfs/`, or `data/processed/newsletters/` on success;
+- `data/failed/tweets/`, `data/failed/articles/`, `data/failed/pdfs/`, or `data/failed/newsletters/` on failure, with an `.error.txt` file.
 
 If `OPENAI_KEY` or `OPENAI_API_KEY` is available, the script also embeds missing chunks after ingestion and quality scoring. If no key is available, ingestion and quality scoring still succeed and the script prints that embeddings were skipped. Each run writes a local log under `data/logs/`.
 
@@ -54,6 +55,7 @@ research-memory migrate
 research-memory ingest-tweets ../twitter-ListTimeline-1779110760541.json
 research-memory ingest-markdown ../insane_analyst_x_interview.md
 research-memory ingest-pdf "../optical networking.pdf"
+research-memory ingest-newsletter "inbox/newsletters/Era of the colossal IPO.eml"
 research-memory score-quality --limit 1000
 research-memory embed-chunks --limit 500
 research-memory ingest-inbox
@@ -122,6 +124,7 @@ research-memory clean-tweets ../twitter-ListTimeline-1779110760541.json --output
 research-memory ingest-tweets ../twitter-ListTimeline-1779110760541.json
 research-memory ingest-markdown ../insane_analyst_x_interview.md
 research-memory ingest-pdf "../optical networking.pdf"
+research-memory ingest-newsletter "inbox/newsletters/Era of the colossal IPO.eml"
 research-memory score-quality --limit 1000
 research-memory score-quality --limit 1000 --rescore
 research-memory mark-quality 123 normal --reason "Human reviewed; useful context."
@@ -142,6 +145,7 @@ research-memory list-themes
 - The current root tweet export shape is the v1 tweet contract.
 - Markdown articles can be loose raw Markdown. Optional frontmatter is supported for `title`, `source`, `author`, `author_handle`, `url`, and `published_at`.
 - PDFs are text-first in v1. The parser preserves PDF metadata, extracts page text with `pypdf`, and stores page numbers on chunk metadata. Scanned/image-only PDFs will need OCR later.
+- Newsletter emails are `.eml` files from Gmail download. V1 prefers `text/plain`, preserves headers/plain/HTML in `raw_payload`, removes Bloomberg tracking/footer/subscription/opinion/game furniture from searchable text, and dedupes by `Message-ID`.
 - Markdown/PDF timestamps prefer visible source/header dates, then source metadata/frontmatter, then filename dates, then `unknown`.
 - Official X API ingestion should be added as a second parser adapter later.
 - Document quality is advisory and append-only. Raw documents are never deleted or rewritten by quality scoring.

@@ -17,10 +17,12 @@ from .embeddings import EmbeddingProvider, embedding_to_pgvector
 from .entities import ExtractedMention, extract_cashtags, normalize_alias, normalize_ticker
 from .parsers import (
     ParsedMarkdownArticle,
+    ParsedNewsletterEmail,
     ParsedPdfDocument,
     ParsedTweet,
     parse_current_tweet_export,
     parse_markdown_article_file,
+    parse_newsletter_email_file,
     parse_pdf_file,
 )
 from .quality import (
@@ -196,6 +198,41 @@ def upsert_source_for_pdf_document(conn: Connection, pdf: ParsedPdfDocument) -> 
                 pdf.source_name,
                 pdf.url,
                 Jsonb({"parser": "pdf_document_v1"}),
+            ),
+        )
+        row = cur.fetchone()
+    return int(row["id"])
+
+
+def upsert_source_for_newsletter_email(conn: Connection, newsletter: ParsedNewsletterEmail) -> int:
+    sender = (newsletter.sender_email or "unknown").lower()
+    newsletter_key = normalize_alias(newsletter.newsletter_name or newsletter.source_name)
+    source_key = f"newsletter_email:{sender}:{newsletter_key}"
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO sources (source_key, source_type, name, handle, url, metadata)
+            VALUES (%s, 'newsletter_email', %s, %s, %s, %s)
+            ON CONFLICT (source_key) DO UPDATE
+            SET name = EXCLUDED.name,
+                handle = EXCLUDED.handle,
+                url = coalesce(EXCLUDED.url, sources.url),
+                metadata = sources.metadata || EXCLUDED.metadata,
+                updated_at = now()
+            RETURNING id
+            """,
+            (
+                source_key,
+                newsletter.source_name,
+                newsletter.sender_email,
+                newsletter.url,
+                Jsonb(
+                    {
+                        "parser": "newsletter_email_v1",
+                        "sender_name": newsletter.sender_name,
+                        "newsletter_name": newsletter.newsletter_name,
+                    }
+                ),
             ),
         )
         row = cur.fetchone()
@@ -474,6 +511,97 @@ def upsert_markdown_document(
                 Jsonb(article.raw_payload),
                 Jsonb(article.metadata),
                 article.content_hash,
+                run_id,
+                existing["id"],
+            ),
+        )
+    return int(existing["id"]), action
+
+
+def upsert_newsletter_document(
+    conn: Connection,
+    *,
+    newsletter: ParsedNewsletterEmail,
+    source_id: int,
+    run_id: str,
+) -> tuple[int, str]:
+    """Insert or update a newsletter email document. Returns (document_id, action)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, content_hash
+            FROM documents
+            WHERE document_type = 'newsletter_email' AND source_document_id = %s
+            """,
+            (newsletter.source_document_id,),
+        )
+        existing = cur.fetchone()
+        if existing is None:
+            cur.execute(
+                """
+                INSERT INTO documents (
+                  document_type, source_id, source_document_id, url,
+                  author_handle, author_name, author_id, title, raw_text,
+                  normalized_text, posted_at, raw_payload, metadata,
+                  content_hash, ingestion_run_id
+                )
+                VALUES (
+                  'newsletter_email', %s, %s, %s,
+                  NULL, %s, NULL, %s, %s,
+                  %s, %s, %s, %s,
+                  %s, %s
+                )
+                RETURNING id
+                """,
+                (
+                    source_id,
+                    newsletter.source_document_id,
+                    newsletter.url,
+                    newsletter.sender_name,
+                    newsletter.title,
+                    newsletter.raw_text,
+                    newsletter.normalized_text,
+                    newsletter.published_at,
+                    Jsonb(newsletter.raw_payload),
+                    Jsonb(newsletter.metadata),
+                    newsletter.content_hash,
+                    run_id,
+                ),
+            )
+            row = cur.fetchone()
+            return int(row["id"]), "inserted"
+
+        action = "unchanged" if existing["content_hash"] == newsletter.content_hash else "updated"
+        cur.execute(
+            """
+            UPDATE documents
+            SET source_id = %s,
+                url = %s,
+                author_handle = NULL,
+                author_name = %s,
+                title = %s,
+                raw_text = %s,
+                normalized_text = %s,
+                posted_at = %s,
+                raw_payload = %s,
+                metadata = %s,
+                content_hash = %s,
+                ingestion_run_id = %s,
+                updated_at = now()
+            WHERE id = %s
+            RETURNING id
+            """,
+            (
+                source_id,
+                newsletter.url,
+                newsletter.sender_name,
+                newsletter.title,
+                newsletter.raw_text,
+                newsletter.normalized_text,
+                newsletter.published_at,
+                Jsonb(newsletter.raw_payload),
+                Jsonb(newsletter.metadata),
+                newsletter.content_hash,
                 run_id,
                 existing["id"],
             ),
@@ -1001,6 +1129,94 @@ def ingest_markdown_file(conn: Connection, path: Path) -> IngestionResult:
                 "mentions_created": mentions_created,
                 "entities_seen": len(entity_tickers),
                 "chunks_created": len(chunks),
+            },
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        with conn:
+            complete_ingestion_run(
+                conn,
+                run_id=run_id,
+                status="failed",
+                documents_seen=1,
+                documents_inserted=inserted,
+                documents_updated=updated,
+            )
+        raise
+    return IngestionResult(
+        run_id=run_id,
+        documents_seen=1,
+        documents_inserted=inserted,
+        documents_updated=updated,
+        mentions_created=mentions_created,
+        entities_seen=len(entity_tickers),
+    )
+
+
+def ingest_newsletter_email_file(conn: Connection, path: Path) -> IngestionResult:
+    newsletter = parse_newsletter_email_file(path)
+    run_id = create_ingestion_run(
+        conn,
+        source_kind="newsletter_email_v1",
+        input_path=str(path),
+        metadata={
+            "parser": "newsletter_email_v1",
+            "newsletter_name": newsletter.newsletter_name,
+        },
+    )
+    inserted = 0
+    updated = 0
+    mentions_created = 0
+    entity_tickers = set()
+    try:
+        source_id = upsert_source_for_newsletter_email(conn, newsletter)
+        document_id, action = upsert_newsletter_document(
+            conn,
+            newsletter=newsletter,
+            source_id=source_id,
+            run_id=run_id,
+        )
+        if action == "inserted":
+            inserted += 1
+        elif action == "updated":
+            updated += 1
+
+        chunks = split_text_chunks(newsletter.body_text)
+        chunk_metadata = [
+            {
+                "parser": "newsletter_email_v1",
+                "source": "newsletter_email_clean_text",
+                "chunk_index": index,
+            }
+            for index, _ in enumerate(chunks)
+        ]
+        replace_document_chunks(
+            conn,
+            document_id=document_id,
+            chunks=chunks,
+            chunk_metadata=chunk_metadata,
+        )
+        mentions = extract_cashtags(newsletter.body_text)
+        entity_tickers.update(mention.ticker for mention in mentions)
+        mentions_created += replace_mentions(
+            conn,
+            document_id=document_id,
+            chunk_id=None,
+            mentions=mentions,
+        )
+        complete_ingestion_run(
+            conn,
+            run_id=run_id,
+            status="completed",
+            documents_seen=1,
+            documents_inserted=inserted,
+            documents_updated=updated,
+            metadata={
+                "mentions_created": mentions_created,
+                "entities_seen": len(entity_tickers),
+                "chunks_created": len(chunks),
+                "cleaning": newsletter.metadata.get("cleaning"),
             },
         )
         conn.commit()

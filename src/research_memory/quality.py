@@ -80,7 +80,7 @@ def make_reason(
 
 def has_source_metadata(document: Mapping[str, Any]) -> bool:
     document_type = document.get("document_type")
-    if document_type in {"article_markdown", "pdf"}:
+    if document_type in {"article_markdown", "pdf", "newsletter_email"}:
         return bool(document.get("title") or document.get("posted_at") or document.get("url"))
     return False
 

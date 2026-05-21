@@ -83,4 +83,4 @@ else
 fi
 
 echo ""
-echo "Done. Drop future tweet JSON files into inbox/tweets, Markdown articles into inbox/articles, or PDFs into inbox/pdfs and run this again."
+echo "Done. Drop future tweet JSON files into inbox/tweets, Markdown articles into inbox/articles, PDFs into inbox/pdfs, or newsletter .eml files into inbox/newsletters and run this again."
