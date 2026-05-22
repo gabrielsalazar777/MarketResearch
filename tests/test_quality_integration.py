@@ -61,6 +61,7 @@ def insert_test_document(
     text: str,
     source_document_id: str,
     posted_at: datetime,
+    title: str | None = None,
     quality_label: str | None = None,
     embedding: list[float] | None = None,
 ) -> int:
@@ -86,7 +87,7 @@ def insert_test_document(
             (
                 source_id,
                 source_document_id,
-                f"Doc {source_document_id}",
+                title or f"Doc {source_document_id}",
                 text,
                 text,
                 posted_at,
@@ -197,6 +198,22 @@ def test_search_downranks_noise_but_does_not_hide_it(pg_conn):
 
     assert [result["document_id"] for result in results] == [normal_id, noise_id]
     assert results[1]["quality_label"] == "noise"
+
+
+def test_search_matches_document_titles(pg_conn):
+    document_id = insert_test_document(
+        pg_conn,
+        title="Markets Daily: Nvidia and the red-hot chip rally",
+        text="The body discusses broader market structure without the exact title phrase.",
+        source_document_id="title-search",
+        posted_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        quality_label="normal",
+    )
+
+    results = search_documents_window(pg_conn, "red-hot chip rally", limit=5)
+
+    assert [result["document_id"] for result in results] == [document_id]
+    assert results[0]["title"] == "Markets Daily: Nvidia and the red-hot chip rally"
 
 
 def test_theme_excludes_noise_by_default_and_can_include_it(pg_conn):

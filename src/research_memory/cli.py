@@ -5,14 +5,21 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from .cleaning import clean_tweet_records, load_json, write_json
-from .config import embedding_batch_size, embedding_dimensions, embedding_model
+from .config import embedding_batch_size, embedding_dimensions, embedding_model, env_value
 from .db import connect, ping
+from .email_sanitizer import sanitize_eml_file
 from .embeddings import OpenAIEmbeddingClient
+from .gmail import (
+    DEFAULT_GMAIL_MAX_RESULTS,
+    DEFAULT_GMAIL_QUERY,
+    sync_gmail_newsletters,
+)
 from .inbox import ensure_inbox_dirs, ingest_inbox
 from .migrations import apply_migrations
 from .store import (
@@ -145,7 +152,16 @@ def cmd_ingest_newsletter(args: argparse.Namespace) -> int:
     input_path = Path(args.input)
     with connect() as conn:
         result = ingest_newsletter_email_file(conn, input_path)
-    print_json(result.__dict__)
+    sanitize_result = sanitize_eml_file(input_path)
+    payload = {
+        **result.__dict__,
+        "sanitized": True,
+        "sanitize_file_changed": sanitize_result.changed,
+        "sanitize_email_replacements": sanitize_result.email_replacements,
+        "sanitize_url_replacements": sanitize_result.url_replacements,
+        "sanitize_dropped_headers": sanitize_result.dropped_headers,
+    }
+    print_json(payload)
     return 0
 
 
@@ -245,9 +261,51 @@ def cmd_ingest_inbox(args: argparse.Namespace) -> int:
                     f"updated={item.documents_updated}, mentions={item.mentions_created}, "
                     f"entities={item.entities_seen}"
                 )
+                if item.sanitized:
+                    print(
+                        "  "
+                        f"sanitized_email=replacements:{item.sanitize_email_replacements}, "
+                        f"url_tracking_removed:{item.sanitize_url_replacements}, "
+                        f"headers_dropped:{item.sanitize_dropped_headers}"
+                    )
             elif item.error:
                 print(f"  error={item.error}")
     return 1 if result.files_failed else 0
+
+
+def cmd_sync_gmail_newsletters(args: argparse.Namespace) -> int:
+    query = args.query or env_value("RESEARCH_MEMORY_GMAIL_QUERY") or DEFAULT_GMAIL_QUERY
+    max_results = args.max_results or int(
+        env_value("RESEARCH_MEMORY_GMAIL_MAX_RESULTS") or DEFAULT_GMAIL_MAX_RESULTS
+    )
+    result = sync_gmail_newsletters(
+        base_dir=Path(args.base_dir),
+        query=query,
+        max_results=max_results,
+        credentials_path=Path(args.credentials) if args.credentials else None,
+        token_path=Path(args.token) if args.token else None,
+        state_path=Path(args.state) if args.state else None,
+        force=args.force,
+        skip_if_missing_credentials=args.skip_if_missing_credentials,
+        open_browser=not args.no_browser,
+    )
+    payload = asdict(result)
+    if args.json:
+        print_json(payload)
+    elif result.status == "skipped":
+        print(f"Gmail newsletter sync skipped: {result.skipped_reason}")
+        print(f"Log: {result.log_path}")
+    else:
+        print(
+            "Gmail newsletter sync complete: "
+            f"{result.files_downloaded} downloaded, {result.messages_skipped} skipped, "
+            f"{result.messages_matched} matched."
+        )
+        print(f"Output: {result.output_dir}")
+        print(f"Log: {result.log_path}")
+        for item in result.files:
+            print(f"- {item.status}: {item.subject or item.gmail_message_id} -> {item.path}")
+    return 0
 
 
 def cmd_search(args: argparse.Namespace) -> int:
@@ -469,6 +527,54 @@ def build_parser() -> argparse.ArgumentParser:
     )
     inbox.add_argument("--json", action="store_true", help="Print JSON output.")
     inbox.set_defaults(func=cmd_ingest_inbox)
+
+    gmail_sync = sub.add_parser(
+        "sync-gmail-newsletters",
+        help="Download read-only Gmail newsletter emails into inbox/newsletters.",
+    )
+    gmail_sync.add_argument(
+        "--base-dir",
+        default=".",
+        help="Research-memory project directory. Defaults to current directory.",
+    )
+    gmail_sync.add_argument(
+        "--query",
+        help=f"Gmail search query. Defaults to {DEFAULT_GMAIL_QUERY!r}.",
+    )
+    gmail_sync.add_argument(
+        "--max-results",
+        type=int,
+        help=f"Maximum Gmail messages to fetch. Defaults to {DEFAULT_GMAIL_MAX_RESULTS}.",
+    )
+    gmail_sync.add_argument(
+        "--credentials",
+        help="Path to OAuth client JSON. Defaults to secrets/gmail-oauth-client.json.",
+    )
+    gmail_sync.add_argument(
+        "--token",
+        help="Path to local OAuth token JSON. Defaults to secrets/gmail-token.json.",
+    )
+    gmail_sync.add_argument(
+        "--state",
+        help="Path to local Gmail sync state JSON. Defaults to data/gmail/newsletter-sync-state.json.",
+    )
+    gmail_sync.add_argument(
+        "--force",
+        action="store_true",
+        help="Redownload messages even when the local sync state has already seen them.",
+    )
+    gmail_sync.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Print the OAuth URL without opening a browser automatically.",
+    )
+    gmail_sync.add_argument(
+        "--skip-if-missing-credentials",
+        action="store_true",
+        help="Exit successfully when no OAuth client JSON exists.",
+    )
+    gmail_sync.add_argument("--json", action="store_true", help="Print JSON output.")
+    gmail_sync.set_defaults(func=cmd_sync_gmail_newsletters)
 
     search = sub.add_parser("search", help="Search document text.")
     search.add_argument("query", help="Search query.")

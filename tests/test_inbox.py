@@ -1,6 +1,9 @@
 from pathlib import Path
+from email.message import EmailMessage
 
+import research_memory.inbox as inbox_module
 from research_memory.inbox import ensure_inbox_dirs, unique_destination
+from research_memory.store import IngestionResult
 
 
 def test_ensure_inbox_dirs_creates_local_staging_tree(tmp_path: Path):
@@ -32,3 +35,48 @@ def test_unique_destination_avoids_overwrite(tmp_path: Path):
     destination = unique_destination(destination_dir, source, "20260518-120000")
 
     assert destination == destination_dir / "20260518-120000-tweet-export-2.json"
+
+
+def test_ingest_inbox_sanitizes_processed_newsletter_files(tmp_path: Path, monkeypatch):
+    ensure_inbox_dirs(tmp_path)
+    source = tmp_path / "inbox" / "newsletters" / "newsletter.eml"
+    message = EmailMessage()
+    message["Delivered-To"] = "gabe@example.com"
+    message["Subject"] = "Markets Daily"
+    message["From"] = "Bloomberg <noreply@news.bloomberg.com>"
+    message["To"] = "gabe@example.com"
+    message["Date"] = "Wed, 20 May 2026 10:04:10 +0000"
+    message["Message-ID"] = "<sample-newsletter@example.com>"
+    message.set_content(
+        "Read https://www.bloomberg.com/news?email=gabe@example.com&hash=abc "
+        "or contact gabe@example.com."
+    )
+    source.write_bytes(message.as_bytes())
+
+    def fake_ingest_newsletter(_conn, path):
+        assert path == source
+        return IngestionResult(
+            run_id="run",
+            documents_seen=1,
+            documents_inserted=1,
+            documents_updated=0,
+            mentions_created=0,
+            entities_seen=0,
+        )
+
+    monkeypatch.setattr(
+        inbox_module,
+        "ingest_newsletter_email_file",
+        fake_ingest_newsletter,
+    )
+
+    result = inbox_module.ingest_inbox(object(), tmp_path)
+    processed_path = Path(result.results[0].destination_path)
+    processed_text = processed_path.read_text(encoding="utf-8")
+
+    assert result.files_succeeded == 1
+    assert result.results[0].sanitized
+    assert result.results[0].sanitize_email_replacements >= 1
+    assert "gabe@example.com" not in processed_text
+    assert "hash=abc" not in processed_text
+    assert "Delivered-To" not in processed_text

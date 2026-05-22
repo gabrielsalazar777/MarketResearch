@@ -8,7 +8,7 @@ This is **not** a trading bot, alert engine, or execution system. It stores and 
 
 ## Fast Start For Gabe Or Gabe
 
-Each person runs their own local copy. Inbox files, processed files, logs, `.env`, virtualenvs, and the local database are intentionally gitignored.
+Each person runs their own local copy. Inbox files, logs, `.env`, virtualenvs, secrets, and the local database are intentionally gitignored. Sanitized processed evidence can be shared deliberately.
 
 ### What You Need Installed
 
@@ -72,6 +72,7 @@ The script will:
 - install the local package;
 - apply database migrations;
 - ingest every supported file in the inbox;
+- sanitize processed newsletter `.eml` files after successful ingestion;
 - move successful files to `data/processed/`;
 - move failed files to `data/failed/` with an error note;
 - score document quality;
@@ -86,6 +87,46 @@ OPENAI_KEY=sk-...
 ```
 
 The `.env` file is local and gitignored. Without this key, ingestion and quality scoring still work; only embeddings and hybrid semantic search are skipped.
+
+### Optional Gmail Newsletter Sync
+
+Gmail sync is local and read-only. It downloads matching messages as raw `.eml` files into `inbox/newsletters/`, then the normal inbox flow ingests, cleans, scores, and embeds them.
+
+Put the downloaded Google OAuth Desktop app JSON here:
+
+```text
+secrets/gmail-oauth-client.json
+```
+
+The first sync opens a Google consent screen and stores a local token at `secrets/gmail-token.json`. Gmail sync state is stored at `data/gmail/newsletter-sync-state.json` so already downloaded emails are skipped on later runs.
+
+Default Bloomberg sync:
+
+```bash
+research-memory sync-gmail-newsletters
+```
+
+Custom sync:
+
+```bash
+research-memory sync-gmail-newsletters --query "from:noreply@news.bloomberg.com newer_than:2d" --max-results 25
+```
+
+Run Gmail sync plus normal ingestion with the opt-in one-click scripts:
+
+macOS:
+
+```bash
+open ingest-with-gmail.command
+```
+
+Windows:
+
+```powershell
+.\ingest-with-gmail.cmd
+```
+
+Use `ingest.command` or `ingest.cmd` when you only want to ingest files already in the inbox. The Gmail one-click scripts ask how many days back to query and default to 2 days when you press Return. Override defaults with `RESEARCH_MEMORY_GMAIL_DAYS`, `RESEARCH_MEMORY_GMAIL_QUERY`, and `RESEARCH_MEMORY_GMAIL_MAX_RESULTS`.
 
 ## Quick Queries
 
@@ -165,6 +206,12 @@ Ingest everything in the inbox:
 research-memory ingest-inbox
 ```
 
+Download matching Gmail newsletters into `inbox/newsletters/`:
+
+```bash
+research-memory sync-gmail-newsletters
+```
+
 Score document quality:
 
 ```bash
@@ -215,6 +262,7 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 - Parser for loose Markdown articles with optional simple frontmatter.
 - Parser for text-first PDFs with page-aware chunks.
 - Parser for Gmail-downloaded `.eml` newsletters.
+- Read-only Gmail newsletter sync into `inbox/newsletters/`.
 - Bloomberg newsletter cleaner that removes footer/subscription/tracking/opinion/game clutter from searchable text.
 - Raw payload preservation.
 - Normalized searchable text.
@@ -280,10 +328,12 @@ PDF:
 Newsletter emails:
 
 - V1 supports `.eml` files downloaded from Gmail.
+- Read-only Gmail sync can download matching emails into `inbox/newsletters/`.
 - Raw headers, plaintext, and HTML are preserved in `raw_payload`.
 - Searchable text is cleaned before chunking.
 - Duplicate emails are deduped by `Message-ID` when present.
-- Gmail API auto-sync is not implemented yet, but the ingestion side is ready for downloaded `.eml` files.
+- Gmail sync state skips already downloaded Gmail message IDs before ingestion.
+- Processed newsletter `.eml` files are sanitized automatically after successful ingestion so personal mail headers, email addresses, and URL tracking do not wait for a separate pre-commit cleanup step.
 
 ## Local Files And Git
 
@@ -291,13 +341,16 @@ These paths are local runtime state and should not be committed:
 
 - `.env`
 - `.venv/`
+- `secrets/`
 - `inbox/`
-- `data/`
+- `data/gmail/`
+- `data/failed/`
+- `data/logs/`
 - local Docker volume data
 
 Each clone has its own local DB. Gabe do **not** automatically share ingested data just because they share the repo.
 
-Before committing processed newsletter `.eml` files, run:
+Processed newsletter `.eml` files are sanitized automatically during inbox ingestion. To resanitize older processed files or audit manually, run:
 
 ```bash
 python3 scripts/sanitize_processed_emails.py
@@ -328,6 +381,9 @@ RESEARCH_MEMORY_EMBEDDING_DIMENSIONS=1536
 RESEARCH_MEMORY_EMBEDDING_BATCH_SIZE=64
 RESEARCH_MEMORY_QUALITY_LIMIT=1000
 RESEARCH_MEMORY_EMBED_LIMIT=500
+RESEARCH_MEMORY_GMAIL_DAYS=2
+RESEARCH_MEMORY_GMAIL_QUERY=from:noreply@news.bloomberg.com newer_than:2d
+RESEARCH_MEMORY_GMAIL_MAX_RESULTS=25
 ```
 
 `OPENAI_API_KEY` is also accepted.
@@ -375,8 +431,10 @@ Start here before changing code:
 - Package code: `src/research_memory/`
 - Tests: `tests/`
 - SQL migrations: `migrations/`
-- One-click macOS script: `ingest.command`
-- One-click Windows script: `ingest.cmd`
+- One-click macOS inbox-only script: `ingest.command`
+- One-click Windows inbox-only script: `ingest.cmd`
+- One-click macOS Gmail+inbox script: `ingest-with-gmail.command`
+- One-click Windows Gmail+inbox script: `ingest-with-gmail.cmd`
 - Docker service: `docker-compose.yml`
 - Planning docs: `agents/`
 
@@ -384,7 +442,7 @@ Important implementation boundaries:
 
 - Keep source-specific parsing isolated in parser/ingestion code so future X API and Gmail API adapters can be added without reshaping the DB.
 - Preserve raw payloads; clean only the normalized/searchable text.
-- Before committing `data/processed/newsletters/*.eml`, run `python3 scripts/sanitize_processed_emails.py` from the repo root, or `py -3 scripts\sanitize_processed_emails.py` on Windows.
+- Processed newsletter `.eml` files are sanitized automatically during ingestion; `scripts/sanitize_processed_emails.py` remains a backstop for older files or manual audits.
 - Do not infer Gabe's live research opinions into saved theses automatically.
 - Canonical themes require Gabe approval.
 - Quality labels are retrieval policy, not deletion policy.

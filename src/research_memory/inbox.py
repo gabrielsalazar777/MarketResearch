@@ -12,6 +12,7 @@ from typing import List
 
 from psycopg import Connection
 
+from .email_sanitizer import sanitize_eml_file
 from .store import (
     IngestionResult,
     ingest_markdown_file,
@@ -31,6 +32,10 @@ class InboxFileResult:
     documents_updated: int = 0
     mentions_created: int = 0
     entities_seen: int = 0
+    sanitized: bool = False
+    sanitize_email_replacements: int = 0
+    sanitize_url_replacements: int = 0
+    sanitize_dropped_headers: int = 0
     error: str = ""
 
 
@@ -77,6 +82,18 @@ def move_file(source: Path, destination: Path) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(source), str(destination))
     return destination
+
+
+def sanitize_processed_newsletter(path: Path, source_kind: str) -> dict:
+    if source_kind != "newsletter_email":
+        return {}
+    result = sanitize_eml_file(path)
+    return {
+        "sanitized": True,
+        "sanitize_email_replacements": result.email_replacements,
+        "sanitize_url_replacements": result.url_replacements,
+        "sanitize_dropped_headers": result.dropped_headers,
+    }
 
 
 def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
@@ -147,6 +164,7 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
             ingestion: IngestionResult = ingest_func(conn, source)
             destination = unique_destination(processed_dir, source, stamp)
             move_file(source, destination)
+            sanitize_counts = sanitize_processed_newsletter(destination, source_kind)
             results.append(
                 InboxFileResult(
                     source_path=str(source),
@@ -157,6 +175,7 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
                     documents_updated=ingestion.documents_updated,
                     mentions_created=ingestion.mentions_created,
                     entities_seen=ingestion.entities_seen,
+                    **sanitize_counts,
                 )
             )
         except Exception as exc:  # pragma: no cover - exercised in manual runs

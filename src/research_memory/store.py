@@ -1384,9 +1384,13 @@ def search_documents_window(
               LEFT JOIN document_chunks c ON c.document_id = d.id
               LEFT JOIN document_current_quality cq ON cq.document_id = d.id
               WHERE (
-                  to_tsvector('english', coalesce(c.text, d.normalized_text, ''))
+                  to_tsvector(
+                    'english',
+                    concat_ws(' ', coalesce(d.title, ''), coalesce(c.text, d.normalized_text, ''))
+                  )
                     @@ plainto_tsquery('english', %s)
                   OR coalesce(c.text, d.normalized_text, '') ILIKE %s
+                  OR coalesce(d.title, '') ILIKE %s
                   OR d.normalized_text ILIKE %s
                 )
                 AND (%s::timestamptz IS NULL OR d.posted_at >= %s)
@@ -1410,6 +1414,7 @@ def search_documents_window(
             """,
             (
                 query,
+                pattern,
                 pattern,
                 pattern,
                 since,
