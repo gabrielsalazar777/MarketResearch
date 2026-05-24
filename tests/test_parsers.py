@@ -11,11 +11,13 @@ from research_memory.parsers import (
     parse_frontmatter_timestamp,
     parse_markdown_article_file,
     parse_newsletter_email_file,
+    parse_newsletter_markdown_file,
     parse_pdf_file,
     parse_pdf_metadata_timestamp,
     parse_pdf_timestamp,
     parse_tweet_timestamp,
     parse_visible_source_timestamp,
+    write_newsletter_markdown_file,
 )
 
 
@@ -147,6 +149,8 @@ def test_clean_newsletter_plain_text_removes_bloomberg_furniture_and_opinion():
                 "Our daily word puzzle with a plot twist.",
                 "One number to start your day",
                 "$129 million",
+                "The move would likely need toconsider raising rates.",
+                "Bill WintersPhotographer: Jason Alden/Bloomberg",
                 "More From Bloomberg",
                 "Enjoying this newsletter? You might also like another one.",
                 "Contact Us <https://www.bloomberg.com/help/>Bloomberg L.P.",
@@ -158,6 +162,8 @@ def test_clean_newsletter_plain_text_removes_bloomberg_furniture_and_opinion():
     assert "Main factual lead" in cleaned
     assert "In other AI news" in cleaned
     assert "$129 million" in cleaned
+    assert "to consider raising" in cleaned
+    assert "Photographer:" not in cleaned
     assert "columnist view" not in cleaned
     assert "Read in browser" not in cleaned
     assert "Play Alphadots" not in cleaned
@@ -194,7 +200,7 @@ Bloomberg L.P.
     assert newsletter.source_document_id == "<sample-newsletter@example.com>"
     assert newsletter.title == "Markets Daily: Nvidia and the red-hot chip rally"
     assert newsletter.newsletter_name == "Markets Daily"
-    assert newsletter.sender_email == "noreply@news.bloomberg.com"
+    assert newsletter.sender_email == "redacted-email@example.invalid"
     assert newsletter.published_at is not None
     assert newsletter.published_at.isoformat() == "2026-05-20T10:04:10+00:00"
     assert newsletter.url == "https://www.bloomberg.com/news/newsletters/2026-05-20/tech-bulls"
@@ -203,6 +209,51 @@ Bloomberg L.P.
     assert "opinion item" not in newsletter.body_text
     assert "Unsubscribe" not in newsletter.body_text
     assert newsletter.raw_payload["headers"]["Subject"].startswith("Markets Daily")
+    assert "raw_html" not in newsletter.raw_payload
+    assert newsletter.raw_text == newsletter.body_text
+
+
+def test_newsletter_markdown_artifact_round_trips_clean_db_content(tmp_path):
+    email_path = tmp_path / "sample.eml"
+    message = EmailMessage()
+    message["Subject"] = "Evening Briefing: Era of the colossal IPO"
+    message["From"] = "Bloomberg <noreply@news.bloomberg.com>"
+    message["Date"] = "Wed, 20 May 2026 21:56:04 +0000"
+    message["Message-ID"] = "<sample-newsletter@example.com>"
+    message.set_content(
+        """SpaceX Files, OpenAI Prepares for Hot IPO Summer
+Read in browser
+<https://www.bloomberg.com/news/newsletters/2026-05-20/spacex-openai>
+OpenAI is getting ready. The artificial intelligence firm is preparing an IPO filing.
+Contact gabe@example.com for details.
+Bloomberg Opinion
+This opinion item should be removed.
+More From Bloomberg
+Unsubscribe
+"""
+    )
+    email_path.write_bytes(message.as_bytes())
+    from_email = parse_newsletter_email_file(email_path)
+    markdown_path = tmp_path / "sample.md"
+
+    write_newsletter_markdown_file(
+        from_email,
+        markdown_path,
+        original_filename=email_path.name,
+    )
+    from_markdown = parse_newsletter_markdown_file(markdown_path)
+    markdown_text = markdown_path.read_text(encoding="utf-8")
+
+    assert markdown_path.suffix == ".md"
+    assert "## Cleaned Body" in markdown_text
+    assert "raw_html" not in markdown_text
+    assert "gabe@example.com" not in markdown_text
+    assert from_markdown.source_document_id == from_email.source_document_id
+    assert from_markdown.title == from_email.title
+    assert from_markdown.published_at == from_email.published_at
+    assert from_markdown.body_text == from_email.body_text
+    assert from_markdown.normalized_text == from_email.normalized_text
+    assert from_markdown.content_hash == from_email.content_hash
 
 
 def test_parse_visible_source_timestamp_accepts_report_header_with_timezone():

@@ -8,15 +8,15 @@ import json
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import List
+from typing import Callable, List, Optional
 
 from psycopg import Connection
 
-from .email_sanitizer import sanitize_eml_file
+from .parsers import parse_newsletter_email_file, write_newsletter_markdown_file
 from .store import (
     IngestionResult,
     ingest_markdown_file,
-    ingest_newsletter_email_file,
+    ingest_newsletter_markdown_file,
     ingest_pdf_file,
     ingest_tweet_file,
 )
@@ -84,16 +84,54 @@ def move_file(source: Path, destination: Path) -> Path:
     return destination
 
 
-def sanitize_processed_newsletter(path: Path, source_kind: str) -> dict:
-    if source_kind != "newsletter_email":
-        return {}
-    result = sanitize_eml_file(path)
-    return {
+def newsletter_markdown_source(source: Path) -> Path:
+    return source.with_suffix(".md")
+
+
+def process_newsletter_email(
+    conn: Connection,
+    source: Path,
+    processed_dir: Path,
+    stamp: str,
+) -> tuple[IngestionResult, Path, dict]:
+    newsletter = parse_newsletter_email_file(source)
+    destination = unique_destination(
+        processed_dir,
+        newsletter_markdown_source(source),
+        stamp,
+    )
+    write_newsletter_markdown_file(
+        newsletter,
+        destination,
+        original_filename=source.name,
+    )
+    try:
+        ingestion = ingest_newsletter_markdown_file(conn, destination)
+    except Exception:
+        if destination.exists():
+            destination.unlink()
+        raise
+    source.unlink()
+    sanitization = newsletter.metadata.get("cleaning", {}).get("artifact_sanitization", {})
+    return ingestion, destination, {
         "sanitized": True,
-        "sanitize_email_replacements": result.email_replacements,
-        "sanitize_url_replacements": result.url_replacements,
-        "sanitize_dropped_headers": result.dropped_headers,
+        "sanitize_email_replacements": int(sanitization.get("email_replacements") or 0),
+        "sanitize_url_replacements": int(sanitization.get("url_replacements") or 0),
+        "sanitize_dropped_headers": 0,
     }
+
+
+def process_regular_file(
+    conn: Connection,
+    source: Path,
+    processed_dir: Path,
+    stamp: str,
+    ingest_func: Callable[[Connection, Path], IngestionResult],
+) -> tuple[IngestionResult, Path, dict]:
+    ingestion = ingest_func(conn, source)
+    destination = unique_destination(processed_dir, source, stamp)
+    move_file(source, destination)
+    return ingestion, destination, {}
 
 
 def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
@@ -151,7 +189,7 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
             "newsletter_email",
             base_dir / "data" / "processed" / "newsletters",
             base_dir / "data" / "failed" / "newsletters",
-            ingest_newsletter_email_file,
+            None,
         )
         for source in sorted(newsletter_inbox_dir.glob("*.eml"))
     )
@@ -160,11 +198,25 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
 
     for source, source_kind, processed_dir, failed_dir, ingest_func in files:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        created_destination: Optional[Path] = None
         try:
-            ingestion: IngestionResult = ingest_func(conn, source)
-            destination = unique_destination(processed_dir, source, stamp)
-            move_file(source, destination)
-            sanitize_counts = sanitize_processed_newsletter(destination, source_kind)
+            if source_kind == "newsletter_email":
+                ingestion, destination, sanitize_counts = process_newsletter_email(
+                    conn,
+                    source,
+                    processed_dir,
+                    stamp,
+                )
+                created_destination = destination
+            else:
+                assert ingest_func is not None
+                ingestion, destination, sanitize_counts = process_regular_file(
+                    conn,
+                    source,
+                    processed_dir,
+                    stamp,
+                    ingest_func,
+                )
             results.append(
                 InboxFileResult(
                     source_path=str(source),
@@ -179,6 +231,8 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
                 )
             )
         except Exception as exc:  # pragma: no cover - exercised in manual runs
+            if created_destination and created_destination.exists():
+                created_destination.unlink()
             destination = unique_destination(failed_dir, source, stamp)
             move_file(source, destination)
             error_path = destination.with_suffix(destination.suffix + ".error.txt")

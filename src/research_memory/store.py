@@ -23,6 +23,7 @@ from .parsers import (
     parse_current_tweet_export,
     parse_markdown_article_file,
     parse_newsletter_email_file,
+    parse_newsletter_markdown_file,
     parse_pdf_file,
 )
 from .quality import (
@@ -1154,14 +1155,19 @@ def ingest_markdown_file(conn: Connection, path: Path) -> IngestionResult:
     )
 
 
-def ingest_newsletter_email_file(conn: Connection, path: Path) -> IngestionResult:
-    newsletter = parse_newsletter_email_file(path)
+def ingest_parsed_newsletter(
+    conn: Connection,
+    path: Path,
+    newsletter: ParsedNewsletterEmail,
+    *,
+    parser_name: str,
+) -> IngestionResult:
     run_id = create_ingestion_run(
         conn,
         source_kind="newsletter_email_v1",
         input_path=str(path),
         metadata={
-            "parser": "newsletter_email_v1",
+            "parser": parser_name,
             "newsletter_name": newsletter.newsletter_name,
         },
     )
@@ -1185,7 +1191,7 @@ def ingest_newsletter_email_file(conn: Connection, path: Path) -> IngestionResul
         chunks = split_text_chunks(newsletter.body_text)
         chunk_metadata = [
             {
-                "parser": "newsletter_email_v1",
+                "parser": parser_name,
                 "source": "newsletter_email_clean_text",
                 "chunk_index": index,
             }
@@ -1239,6 +1245,26 @@ def ingest_newsletter_email_file(conn: Connection, path: Path) -> IngestionResul
         documents_updated=updated,
         mentions_created=mentions_created,
         entities_seen=len(entity_tickers),
+    )
+
+
+def ingest_newsletter_email_file(conn: Connection, path: Path) -> IngestionResult:
+    newsletter = parse_newsletter_email_file(path)
+    return ingest_parsed_newsletter(
+        conn,
+        path,
+        newsletter,
+        parser_name="newsletter_email_v1",
+    )
+
+
+def ingest_newsletter_markdown_file(conn: Connection, path: Path) -> IngestionResult:
+    newsletter = parse_newsletter_markdown_file(path)
+    return ingest_parsed_newsletter(
+        conn,
+        path,
+        newsletter,
+        parser_name="newsletter_markdown_v1",
     )
 
 

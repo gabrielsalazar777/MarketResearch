@@ -18,6 +18,7 @@ from urllib.parse import urlsplit, urlunsplit
 from pypdf import PdfReader
 
 from .cleaning import ZERO_WIDTH_RE, iter_records, normalize_text, strip_unsafe_text_chars
+from .email_sanitizer import REDACTED_EMAIL, sanitize_text, strip_url_tracking
 
 MONTH_NUMBERS = {
     "january": 1,
@@ -50,6 +51,8 @@ FILENAME_DATE_RE = re.compile(r"\b(?P<year>20\d{2})[-_](?P<month>\d{1,2})[-_](?P
 FILENAME_COMPACT_DATE_RE = re.compile(r"\b(?P<year>20\d{2})(?P<month>\d{2})(?P<day>\d{2})\b")
 EMAIL_LINK_RE = re.compile(r"<(?:https?://|mailto:)[^>]+>", re.IGNORECASE)
 HTML_TAG_RE = re.compile(r"<[^>]+>")
+NEWSLETTER_MARKDOWN_BODY_HEADING = "## Cleaned Body"
+NEWSLETTER_MARKDOWN_SCHEMA = "newsletter_markdown_v1"
 SIGN_UP_INLINE_RE = re.compile(
     r"\b(sign up now|if you(?:'|’)re not already on the list)\b.*$",
     re.IGNORECASE,
@@ -98,6 +101,11 @@ JUNK_RESUME_HEADINGS = {
     "More From Bloomberg",
     "More from Bloomberg",
 }
+NEWSLETTER_TEXT_REPAIRS = (
+    (re.compile(r"\btoconsider\b", re.IGNORECASE), "to consider"),
+    (re.compile(r"\banimplosion\b", re.IGNORECASE), "an implosion"),
+    (re.compile(r"\bBezosis\b"), "Bezos is"),
+)
 
 
 @dataclass(frozen=True)
@@ -209,6 +217,24 @@ def stable_text_hash(text: str) -> str:
 
 def stable_file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def stable_newsletter_hash(
+    *,
+    source_document_id: str,
+    title: str,
+    published_at: Optional[datetime],
+    url: Optional[str],
+    body_text: str,
+) -> str:
+    payload = {
+        "source_document_id": source_document_id,
+        "title": title,
+        "published_at": published_at.isoformat() if published_at else None,
+        "url": strip_url_tracking(url) if url else None,
+        "body_text": body_text,
+    }
+    return stable_json_hash(payload)
 
 
 def parse_tweet_timestamp(value: Any) -> Optional[datetime]:
@@ -417,11 +443,14 @@ def first_bloomberg_newsletter_url(text: str) -> Optional[str]:
 
 
 def strip_newsletter_links(line: str) -> str:
-    text = EMAIL_LINK_RE.sub("", line)
+    text = EMAIL_LINK_RE.sub(" ", line)
     text = SIGN_UP_INLINE_RE.sub("", text)
     text = YOUR_WATCHLIST_RE.sub("", text)
     text = re.sub(r"\s+([.,;:])", r"\1", text)
-    return normalize_text(text)
+    text = normalize_text(text)
+    for pattern, replacement in NEWSLETTER_TEXT_REPAIRS:
+        text = pattern.sub(replacement, text)
+    return text
 
 
 def is_noise_newsletter_line(line: str) -> bool:
@@ -434,6 +463,7 @@ def is_noise_newsletter_line(line: str) -> bool:
         or line.lower() == "watchlist"
         or lowered.startswith("market data as of ")
         or lowered.startswith("welcome to bloomberg")
+        or "photographer:" in lowered
         or "if you’re not already on the list" in lowered
         or "if you're not already on the list" in lowered
         or bool(re.fullmatch(r"<[^>]+>", line))
@@ -507,6 +537,106 @@ def clean_newsletter_plain_text(raw_text: str) -> tuple[str, Dict[str, Any]]:
     return cleaned_text, metadata
 
 
+def sanitize_newsletter_body_text(text: str, metadata: Dict[str, Any]) -> str:
+    """Apply final PII/link sanitization to a cleaned newsletter body."""
+    sanitized, email_replacements, url_replacements = sanitize_text(text)
+    metadata["artifact_sanitization"] = {
+        "email_replacements": email_replacements,
+        "url_replacements": url_replacements,
+    }
+    return sanitized.strip()
+
+
+def safe_newsletter_headers(headers: Dict[str, str]) -> Dict[str, str]:
+    safe_headers: Dict[str, str] = {}
+    for key in ("Subject", "Date", "Message-ID"):
+        if headers.get(key):
+            safe_headers[key] = headers[key]
+    if headers.get("From"):
+        sender_name, _ = parseaddr(headers["From"])
+        safe_headers["From"] = sender_name or "Research Memory Sender"
+    return safe_headers
+
+
+def quote_frontmatter_value(value: Any) -> str:
+    text = "" if value is None else str(value)
+    text = normalize_text(text).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{text}"'
+
+
+def render_newsletter_markdown(
+    newsletter: ParsedNewsletterEmail,
+    *,
+    original_filename: Optional[str] = None,
+) -> str:
+    """Render a cleaned newsletter artifact for git sharing and re-ingestion."""
+    frontmatter = {
+        "research_memory_type": "newsletter_email",
+        "schema_version": NEWSLETTER_MARKDOWN_SCHEMA,
+        "title": newsletter.title,
+        "source": newsletter.source_name,
+        "sender_name": newsletter.sender_name or "",
+        "sender_email": REDACTED_EMAIL,
+        "newsletter_name": newsletter.newsletter_name or "",
+        "published_at": newsletter.published_at.isoformat() if newsletter.published_at else "",
+        "source_document_id": newsletter.source_document_id,
+        "message_id": newsletter.metadata.get("message_id") or newsletter.source_document_id,
+        "url": newsletter.url or "",
+        "original_filename": original_filename or newsletter.metadata.get("filename") or "",
+        "canonical_content_hash": newsletter.content_hash,
+    }
+    metadata_lines = [
+        f"{key}: {quote_frontmatter_value(value)}"
+        for key, value in frontmatter.items()
+        if value is not None
+    ]
+    visible_metadata = [
+        f"Source: {newsletter.source_name}",
+        f"Published: {newsletter.published_at.isoformat() if newsletter.published_at else 'Unknown'}",
+    ]
+    if newsletter.url:
+        visible_metadata.append(f"URL: {newsletter.url}")
+    body = newsletter.body_text.strip()
+    return "\n".join(
+        [
+            "---",
+            *metadata_lines,
+            "---",
+            "",
+            f"# {newsletter.title}",
+            "",
+            *visible_metadata,
+            "",
+            NEWSLETTER_MARKDOWN_BODY_HEADING,
+            "",
+            body,
+            "",
+        ]
+    )
+
+
+def write_newsletter_markdown_file(
+    newsletter: ParsedNewsletterEmail,
+    destination: Path,
+    *,
+    original_filename: Optional[str] = None,
+) -> Path:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(
+        render_newsletter_markdown(newsletter, original_filename=original_filename),
+        encoding="utf-8",
+    )
+    return destination
+
+
+def extract_newsletter_markdown_body(body: str) -> str:
+    lines = body.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip() == NEWSLETTER_MARKDOWN_BODY_HEADING:
+            return "\n".join(lines[index + 1 :]).strip()
+    return body.strip()
+
+
 def parse_simple_frontmatter(text: str) -> tuple[Dict[str, str], str]:
     """Parse optional simple YAML-style frontmatter without requiring PyYAML."""
     if not text.startswith("---"):
@@ -527,7 +657,10 @@ def parse_simple_frontmatter(text: str) -> tuple[Dict[str, str], str]:
         if not line.strip() or line.lstrip().startswith("#") or ":" not in line:
             continue
         key, value = line.split(":", 1)
-        metadata[key.strip().lower()] = value.strip().strip("\"'")
+        raw_value = value.strip()
+        if len(raw_value) >= 2 and raw_value[0] == raw_value[-1] and raw_value[0] in {"'", '"'}:
+            raw_value = raw_value[1:-1]
+        metadata[key.strip().lower()] = raw_value.replace('\\"', '"').replace("\\\\", "\\")
     body = "\n".join(lines[end_index + 1 :]).strip()
     return metadata, body
 
@@ -749,7 +882,7 @@ def parse_pdf_file(path: Path) -> ParsedPdfDocument:
 def parse_newsletter_email_file(path: Path) -> ParsedNewsletterEmail:
     """Parse a Gmail-downloaded .eml newsletter export."""
     raw_bytes = path.read_bytes()
-    content_hash = hashlib.sha256(raw_bytes).hexdigest()
+    original_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     message = BytesParser(policy=policy.default).parsebytes(raw_bytes)
     headers = {key: str(value) for key, value in message.items()}
     subject = str(message.get("subject") or title_from_filename(path))
@@ -758,21 +891,30 @@ def parse_newsletter_email_file(path: Path) -> ParsedNewsletterEmail:
     html_text = extract_email_part(message, "text/html")
     raw_text = plain_text or html_to_text(html_text)
     body_text, cleaning_metadata = clean_newsletter_plain_text(raw_text)
+    body_text = sanitize_newsletter_body_text(body_text, cleaning_metadata)
     timestamp = parse_email_timestamp(message.get("date"))
     message_id = str(message.get("message-id") or "").strip()
-    source_document_id = message_id or f"newsletter_email:{content_hash}"
+    source_document_id = message_id or f"newsletter_email:{original_sha256}"
     newsletter_name = infer_newsletter_name(subject, raw_text)
     url = first_bloomberg_newsletter_url(raw_text)
     source_name = newsletter_name or sender_name or sender_email or "Email Newsletter"
+    content_hash = stable_newsletter_hash(
+        source_document_id=source_document_id,
+        title=subject,
+        published_at=timestamp.value,
+        url=url,
+        body_text=body_text,
+    )
     metadata = {
         "parser": "newsletter_email_v1",
         "filename": path.name,
         "message_id": message_id or None,
-        "sender_email": sender_email or None,
+        "sender_email": REDACTED_EMAIL if sender_email else None,
         "newsletter_name": newsletter_name,
         "timestamp": timestamp.as_metadata(),
         "cleaning": cleaning_metadata,
         "source_document_id_strategy": "message_id" if message_id else "content_hash",
+        "original_sha256": original_sha256,
     }
 
     return ParsedNewsletterEmail(
@@ -780,20 +922,84 @@ def parse_newsletter_email_file(path: Path) -> ParsedNewsletterEmail:
         title=subject,
         source_name=source_name,
         sender_name=sender_name or None,
-        sender_email=sender_email or None,
+        sender_email=REDACTED_EMAIL if sender_email else None,
         newsletter_name=newsletter_name,
         url=url,
         published_at=timestamp.value,
-        raw_text=raw_text,
+        raw_text=body_text,
         body_text=body_text,
         normalized_text=normalize_text(body_text),
         raw_payload={
             "format": "eml",
             "filename": path.name,
-            "sha256": content_hash,
-            "headers": headers,
-            "raw_plain_text": plain_text,
-            "raw_html": html_text,
+            "sha256": original_sha256,
+            "headers": safe_newsletter_headers(headers),
+            "cleaned_text": body_text,
+        },
+        metadata=metadata,
+        content_hash=content_hash,
+    )
+
+
+def parse_newsletter_markdown_file(path: Path) -> ParsedNewsletterEmail:
+    """Parse a cleaned processed newsletter Markdown artifact."""
+    raw_markdown = strip_unsafe_text_chars(path.read_text(encoding="utf-8"))
+    frontmatter, body = parse_simple_frontmatter(raw_markdown)
+    body_text = extract_newsletter_markdown_body(body)
+    timestamp = parse_frontmatter_timestamp(frontmatter)
+    title = frontmatter.get("title") or first_markdown_heading(body) or title_from_filename(path)
+    source_document_id = (
+        frontmatter.get("source_document_id")
+        or frontmatter.get("message_id")
+        or frontmatter.get("url")
+        or f"newsletter_markdown:{stable_text_hash(body_text)}"
+    )
+    url = frontmatter.get("url") or None
+    source_name = (
+        frontmatter.get("source")
+        or frontmatter.get("newsletter_name")
+        or "Email Newsletter"
+    )
+    body_text = sanitize_newsletter_body_text(body_text, {})
+    content_hash = stable_newsletter_hash(
+        source_document_id=source_document_id,
+        title=title,
+        published_at=timestamp.value,
+        url=url,
+        body_text=body_text,
+    )
+    metadata = {
+        "parser": NEWSLETTER_MARKDOWN_SCHEMA,
+        "filename": path.name,
+        "message_id": frontmatter.get("message_id") or None,
+        "sender_email": frontmatter.get("sender_email") or None,
+        "newsletter_name": frontmatter.get("newsletter_name") or None,
+        "timestamp": timestamp.as_metadata(),
+        "frontmatter": frontmatter,
+        "source_document_id_strategy": (
+            "frontmatter:source_document_id"
+            if frontmatter.get("source_document_id")
+            else "content_hash"
+        ),
+    }
+
+    return ParsedNewsletterEmail(
+        source_document_id=source_document_id,
+        title=title,
+        source_name=source_name,
+        sender_name=frontmatter.get("sender_name") or None,
+        sender_email=frontmatter.get("sender_email") or None,
+        newsletter_name=frontmatter.get("newsletter_name") or None,
+        url=url,
+        published_at=timestamp.value,
+        raw_text=body_text,
+        body_text=body_text,
+        normalized_text=normalize_text(body_text),
+        raw_payload={
+            "format": "newsletter_markdown",
+            "filename": path.name,
+            "frontmatter": frontmatter,
+            "cleaned_text": body_text,
         },
         metadata=metadata,
         content_hash=content_hash,

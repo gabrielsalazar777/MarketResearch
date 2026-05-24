@@ -30,6 +30,7 @@ from .store import (
     hybrid_search_documents,
     ingest_markdown_file,
     ingest_newsletter_email_file,
+    ingest_newsletter_markdown_file,
     ingest_pdf_file,
     ingest_tweet_file,
     list_themes,
@@ -162,16 +163,25 @@ def cmd_ingest_pdf(args: argparse.Namespace) -> int:
 def cmd_ingest_newsletter(args: argparse.Namespace) -> int:
     input_path = Path(args.input)
     with connect() as conn:
-        result = ingest_newsletter_email_file(conn, input_path)
-    sanitize_result = sanitize_eml_file(input_path)
-    payload = {
-        **result.__dict__,
-        "sanitized": True,
-        "sanitize_file_changed": sanitize_result.changed,
-        "sanitize_email_replacements": sanitize_result.email_replacements,
-        "sanitize_url_replacements": sanitize_result.url_replacements,
-        "sanitize_dropped_headers": sanitize_result.dropped_headers,
-    }
+        if input_path.suffix.lower() in {".md", ".markdown"}:
+            result = ingest_newsletter_markdown_file(conn, input_path)
+            payload = {
+                **result.__dict__,
+                "artifact_format": "newsletter_markdown",
+                "sanitized": True,
+            }
+        else:
+            result = ingest_newsletter_email_file(conn, input_path)
+            sanitize_result = sanitize_eml_file(input_path)
+            payload = {
+                **result.__dict__,
+                "artifact_format": "eml",
+                "sanitized": True,
+                "sanitize_file_changed": sanitize_result.changed,
+                "sanitize_email_replacements": sanitize_result.email_replacements,
+                "sanitize_url_replacements": sanitize_result.url_replacements,
+                "sanitize_dropped_headers": sanitize_result.dropped_headers,
+            }
     print_json(payload)
     return 0
 

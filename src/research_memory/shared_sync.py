@@ -16,6 +16,7 @@ from .store import (
     IngestionResult,
     ingest_markdown_file,
     ingest_newsletter_email_file,
+    ingest_newsletter_markdown_file,
     ingest_pdf_file,
     ingest_tweet_file,
 )
@@ -154,6 +155,8 @@ def processed_file_kind(relative_path: Path) -> Optional[str]:
         return "pdf"
     if folder == "newsletters" and suffix == ".eml":
         return "newsletter_email"
+    if folder == "newsletters" and suffix in {".md", ".markdown"}:
+        return "newsletter_markdown"
     return None
 
 
@@ -237,6 +240,8 @@ def ingest_processed_file(
         ingestion = ingest_pdf_file(conn, path)
     elif pending.evidence_kind == "newsletter_email":
         ingestion = ingest_newsletter_email_file(conn, path)
+    elif pending.evidence_kind == "newsletter_markdown":
+        ingestion = ingest_newsletter_markdown_file(conn, path)
     else:
         raise ValueError(f"Unsupported evidence kind: {pending.evidence_kind}")
     return result_from_ingestion(pending, ingestion)

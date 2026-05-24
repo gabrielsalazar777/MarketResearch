@@ -54,6 +54,12 @@ def test_processed_file_kind_accepts_supported_processed_paths():
     )
     assert (
         shared_sync.processed_file_kind(
+            Path("data/processed/newsletters/sample.md")
+        )
+        == "newsletter_markdown"
+    )
+    assert (
+        shared_sync.processed_file_kind(
             Path("data/processed/articles/sample.markdown")
         )
         == "article_markdown"
@@ -162,3 +168,42 @@ def test_sync_shared_processed_evidence_uses_git_diff_after_pull(tmp_path: Path,
     assert result.before_ref == "before-ref"
     assert result.after_ref == "after-ref"
     assert result.files_ingested == 1
+
+
+def test_sync_shared_processed_evidence_ingests_newsletter_markdown(
+    tmp_path: Path,
+    monkeypatch,
+):
+    relative_path = Path("data/processed/newsletters/newsletter.md")
+    absolute_path = tmp_path / relative_path
+    absolute_path.parent.mkdir(parents=True)
+    absolute_path.write_text("# Newsletter\n\nBody", encoding="utf-8")
+    runner = FakeGitRunner(tracked_paths=[relative_path.as_posix()])
+
+    def fake_ingest_newsletter_markdown_file(_conn, path):
+        assert path == absolute_path
+        return IngestionResult(
+            run_id="run",
+            documents_seen=1,
+            documents_inserted=1,
+            documents_updated=0,
+            mentions_created=0,
+            entities_seen=0,
+        )
+
+    monkeypatch.setattr(
+        shared_sync,
+        "ingest_newsletter_markdown_file",
+        fake_ingest_newsletter_markdown_file,
+    )
+
+    result = shared_sync.sync_shared_processed_evidence(
+        FakeConnection(),
+        repo_dir=tmp_path,
+        base_dir=tmp_path / "research-memory",
+        skip_pull=True,
+        runner=runner,
+    )
+
+    assert result.files_ingested == 1
+    assert result.results[0].evidence_kind == "newsletter_markdown"

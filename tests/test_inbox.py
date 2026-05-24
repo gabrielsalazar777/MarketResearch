@@ -37,7 +37,7 @@ def test_unique_destination_avoids_overwrite(tmp_path: Path):
     assert destination == destination_dir / "20260518-120000-tweet-export-2.json"
 
 
-def test_ingest_inbox_sanitizes_processed_newsletter_files(tmp_path: Path, monkeypatch):
+def test_ingest_inbox_writes_processed_newsletter_markdown(tmp_path: Path, monkeypatch):
     ensure_inbox_dirs(tmp_path)
     source = tmp_path / "inbox" / "newsletters" / "newsletter.eml"
     message = EmailMessage()
@@ -53,8 +53,13 @@ def test_ingest_inbox_sanitizes_processed_newsletter_files(tmp_path: Path, monke
     )
     source.write_bytes(message.as_bytes())
 
-    def fake_ingest_newsletter(_conn, path):
-        assert path == source
+    def fake_ingest_newsletter_markdown(_conn, path):
+        assert path.suffix == ".md"
+        markdown_text = path.read_text(encoding="utf-8")
+        assert "## Cleaned Body" in markdown_text
+        assert "Delivered-To" not in markdown_text
+        assert "gabe@example.com" not in markdown_text
+        assert "hash=abc" not in markdown_text
         return IngestionResult(
             run_id="run",
             documents_seen=1,
@@ -66,8 +71,8 @@ def test_ingest_inbox_sanitizes_processed_newsletter_files(tmp_path: Path, monke
 
     monkeypatch.setattr(
         inbox_module,
-        "ingest_newsletter_email_file",
-        fake_ingest_newsletter,
+        "ingest_newsletter_markdown_file",
+        fake_ingest_newsletter_markdown,
     )
 
     result = inbox_module.ingest_inbox(object(), tmp_path)
@@ -75,6 +80,8 @@ def test_ingest_inbox_sanitizes_processed_newsletter_files(tmp_path: Path, monke
     processed_text = processed_path.read_text(encoding="utf-8")
 
     assert result.files_succeeded == 1
+    assert processed_path.suffix == ".md"
+    assert not source.exists()
     assert result.results[0].sanitized
     assert result.results[0].sanitize_email_replacements >= 1
     assert "gabe@example.com" not in processed_text

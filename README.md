@@ -72,8 +72,8 @@ The script will:
 - install the local package;
 - apply database migrations;
 - ingest every supported file in the inbox;
-- sanitize processed newsletter `.eml` files after successful ingestion;
-- move successful files to `data/processed/`;
+- convert processed newsletter emails into clean structured Markdown after successful ingestion;
+- move successful processed artifacts to `data/processed/`;
 - move failed files to `data/failed/` with an error note;
 - score document quality;
 - embed missing chunks if `OPENAI_KEY` or `OPENAI_API_KEY` is configured.
@@ -153,7 +153,7 @@ The sync command:
 - on later runs, considers only processed evidence files introduced by the pull;
 - skips files already synced by the same path and SHA-256 content;
 - also skips duplicate content already seen under a different processed path;
-- ingests supported processed tweets, articles, PDFs, and newsletters;
+- ingests supported processed tweets, articles, PDFs, and structured newsletter Markdown;
 - quality-scores newly unscored documents;
 - embeds missing chunks when `OPENAI_KEY` or `OPENAI_API_KEY` exists.
 
@@ -298,10 +298,10 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 - Parser for the current tweet export JSON shape.
 - Parser for loose Markdown articles with optional simple frontmatter.
 - Parser for text-first PDFs with page-aware chunks.
-- Parser for Gmail-downloaded `.eml` newsletters.
+- Parser for Gmail-downloaded `.eml` newsletters and processed newsletter Markdown.
 - Read-only Gmail newsletter sync into `inbox/newsletters/`.
-- Bloomberg newsletter cleaner that removes footer/subscription/tracking/opinion/game clutter from searchable text.
-- Raw payload preservation.
+- Bloomberg newsletter cleaner that removes footer/subscription/tracking/opinion/game clutter before newsletter Markdown is shared or chunked.
+- Raw payload preservation for tweets/articles/PDFs; newsletters preserve cleaned structured artifacts and safe metadata instead of MIME/HTML.
 - Normalized searchable text.
 - Timestamp derivation for Markdown/PDF files.
 - Source-account, ticker, theme, text, and hybrid search queries.
@@ -366,11 +366,12 @@ Newsletter emails:
 
 - V1 supports `.eml` files downloaded from Gmail.
 - Read-only Gmail sync can download matching emails into `inbox/newsletters/`.
-- Raw headers, plaintext, and HTML are preserved in `raw_payload`.
-- Searchable text is cleaned before chunking.
+- Inbox `.eml` files are cleaned into structured processed Markdown before DB ingestion.
+- Processed newsletter Markdown is the shareable artifact and re-ingestion contract.
+- Searchable text is cleaned before chunking, with opinion/footer/subscription/tracking clutter removed.
 - Duplicate emails are deduped by `Message-ID` when present.
 - Gmail sync state skips already downloaded Gmail message IDs before ingestion.
-- Processed newsletter `.eml` files are sanitized automatically after successful ingestion so personal mail headers, email addresses, and URL tracking do not wait for a separate pre-commit cleanup step.
+- Personal mail headers, email addresses, URL tracking, MIME base64, and HTML furniture are excluded from processed newsletter Markdown.
 
 ## Local Files And Git
 
@@ -388,7 +389,7 @@ These paths are local runtime state and should not be committed:
 
 Each clone has its own local DB. Gabe do **not** automatically share ingested data just because they share the repo.
 
-Processed newsletter `.eml` files are sanitized automatically during inbox ingestion. To resanitize older processed files or audit manually, run:
+Older processed newsletter `.eml` files can still be audited or sanitized manually, but new inbox ingestion writes structured `.md` newsletter artifacts instead:
 
 ```bash
 python3 scripts/sanitize_processed_emails.py
@@ -481,8 +482,8 @@ Start here before changing code:
 Important implementation boundaries:
 
 - Keep source-specific parsing isolated in parser/ingestion code so future X API and Gmail API adapters can be added without reshaping the DB.
-- Preserve raw payloads; clean only the normalized/searchable text.
-- Processed newsletter `.eml` files are sanitized automatically during ingestion; `scripts/sanitize_processed_emails.py` remains a backstop for older files or manual audits.
+- Preserve raw payloads where safe; newsletter emails are converted to cleaned Markdown artifacts for sharing and re-ingestion.
+- `scripts/sanitize_processed_emails.py` remains a backstop for older processed `.eml` files or manual audits.
 - Do not infer Gabe's live research opinions into saved theses automatically.
 - Canonical themes require Gabe approval.
 - Quality labels are retrieval policy, not deletion policy.
