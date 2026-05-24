@@ -128,6 +128,37 @@ Windows:
 
 Use `ingest.command` or `ingest.cmd` when you only want to ingest files already in the inbox. The Gmail one-click scripts ask how many days back to query and default to 2 days when you press Return. Override defaults with `RESEARCH_MEMORY_GMAIL_DAYS`, `RESEARCH_MEMORY_GMAIL_QUERY`, and `RESEARCH_MEMORY_GMAIL_MAX_RESULTS`.
 
+### Shared Evidence Sync
+
+Gabe can share sanitized processed evidence through git without sharing one cloud database. Each person keeps their own local Postgres database.
+
+To pull `main` and ingest shared processed evidence into the local DB:
+
+macOS:
+
+```bash
+open sync-shared-evidence.command
+```
+
+Windows:
+
+```powershell
+.\sync-shared-evidence.cmd
+```
+
+The sync command:
+
+- pulls `origin/main` with fast-forward only;
+- on first run, considers all tracked files in `data/processed/`;
+- on later runs, considers only processed evidence files introduced by the pull;
+- skips files already synced by the same path and SHA-256 content;
+- also skips duplicate content already seen under a different processed path;
+- ingests supported processed tweets, articles, PDFs, and newsletters;
+- quality-scores newly unscored documents;
+- embeds missing chunks when `OPENAI_KEY` or `OPENAI_API_KEY` exists.
+
+Local sync state is stored in `data/shared-sync-state.json` and is intentionally not committed.
+
 ## Quick Queries
 
 Run these from `` after ingestion.
@@ -210,6 +241,12 @@ Download matching Gmail newsletters into `inbox/newsletters/`:
 
 ```bash
 research-memory sync-gmail-newsletters
+```
+
+Pull shared processed evidence from GitHub and ingest it locally:
+
+```bash
+research-memory sync-shared-evidence
 ```
 
 Score document quality:
@@ -344,6 +381,7 @@ These paths are local runtime state and should not be committed:
 - `secrets/`
 - `inbox/`
 - `data/gmail/`
+- `data/shared-sync-state.json`
 - `data/failed/`
 - `data/logs/`
 - local Docker volume data
@@ -435,6 +473,8 @@ Start here before changing code:
 - One-click Windows inbox-only script: `ingest.cmd`
 - One-click macOS Gmail+inbox script: `ingest-with-gmail.command`
 - One-click Windows Gmail+inbox script: `ingest-with-gmail.cmd`
+- One-click macOS shared-evidence sync script: `sync-shared-evidence.command`
+- One-click Windows shared-evidence sync script: `sync-shared-evidence.cmd`
 - Docker service: `docker-compose.yml`
 - Planning docs: `agents/`
 

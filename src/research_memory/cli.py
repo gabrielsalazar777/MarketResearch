@@ -22,6 +22,7 @@ from .gmail import (
 )
 from .inbox import ensure_inbox_dirs, ingest_inbox
 from .migrations import apply_migrations
+from .shared_sync import result_to_dict, sync_shared_processed_evidence
 from .store import (
     create_theme,
     embed_missing_chunks,
@@ -95,6 +96,15 @@ def parse_datetime_arg(value: Optional[str]) -> Optional[datetime]:
         raise argparse.ArgumentTypeError(
             f"Invalid datetime/date: {value}. Use YYYY-MM-DD or ISO datetime."
         ) from exc
+
+
+def default_repo_dir_for_base(base_dir: Path) -> Path:
+    resolved = base_dir.resolve()
+    if (resolved / ".git").exists():
+        return resolved
+    if (resolved.parent / ".git").exists():
+        return resolved.parent
+    return resolved.parent
 
 
 def cmd_migrate(_: argparse.Namespace) -> int:
@@ -306,6 +316,84 @@ def cmd_sync_gmail_newsletters(args: argparse.Namespace) -> int:
         for item in result.files:
             print(f"- {item.status}: {item.subject or item.gmail_message_id} -> {item.path}")
     return 0
+
+
+def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
+    base_dir = Path(args.base_dir)
+    repo_dir = Path(args.repo_dir) if args.repo_dir else default_repo_dir_for_base(base_dir)
+    with connect() as conn:
+        result = sync_shared_processed_evidence(
+            conn,
+            repo_dir=repo_dir,
+            base_dir=base_dir,
+            remote=args.remote,
+            branch=args.branch,
+            state_path=Path(args.state) if args.state else None,
+            skip_pull=args.skip_pull,
+            all_files=args.all,
+            before_ingest=apply_migrations,
+        )
+        quality_result = score_documents_quality(
+            conn,
+            limit=args.quality_limit,
+            scorer_version=args.scorer_version,
+            rescore=False,
+        )
+        conn.commit()
+    embedding_payload: Dict[str, Any] = {"status": "skipped", "reason": "disabled"}
+    if not args.no_embed:
+        if env_value("OPENAI_API_KEY", "OPENAI_KEY"):
+            provider = OpenAIEmbeddingClient.from_env()
+            with connect() as conn:
+                embedding_result = embed_missing_chunks(
+                    conn,
+                    provider=provider,
+                    model=args.model or embedding_model(),
+                    dimensions=args.dimensions or embedding_dimensions(),
+                    batch_size=args.batch_size or embedding_batch_size(),
+                    limit=args.embed_limit,
+                )
+            embedding_payload = {"status": "ok", **embedding_result.__dict__}
+        else:
+            embedding_payload = {
+                "status": "skipped",
+                "reason": "missing_openai_key",
+            }
+
+    payload = {
+        "shared_evidence": result_to_dict(result),
+        "quality": quality_result.__dict__,
+        "embeddings": embedding_payload,
+    }
+    if args.json:
+        print_json(payload)
+    else:
+        print(
+            "Shared evidence sync complete: "
+            f"{result.files_ingested} ingested, {result.files_skipped} skipped, "
+            f"{result.files_failed} failed, {result.candidate_files} candidate file(s)."
+        )
+        print(f"Git refs: {result.before_ref[:8]} -> {result.after_ref[:8]}")
+        print(f"State: {result.state_path}")
+        for item in result.results:
+            detail = item.reason or item.error or (
+                f"documents={item.documents_seen}, inserted={item.documents_inserted}, "
+                f"updated={item.documents_updated}"
+            )
+            print(f"- {item.status}: {item.relative_path} ({detail})")
+        print(
+            "Quality scoring: "
+            f"{quality_result.events_inserted} event(s), labels={quality_result.labels}"
+        )
+        if embedding_payload["status"] == "ok":
+            print(
+                "Embeddings: "
+                f"{embedding_payload['chunks_embedded']} embedded, "
+                f"{embedding_payload['chunks_seen']} seen."
+            )
+        else:
+            print(f"Embeddings skipped: {embedding_payload['reason']}")
+    return 1 if result.files_failed else 0
 
 
 def cmd_search(args: argparse.Namespace) -> int:
@@ -575,6 +663,67 @@ def build_parser() -> argparse.ArgumentParser:
     )
     gmail_sync.add_argument("--json", action="store_true", help="Print JSON output.")
     gmail_sync.set_defaults(func=cmd_sync_gmail_newsletters)
+
+    shared_sync = sub.add_parser(
+        "sync-shared-evidence",
+        help="Pull main and ingest newly shared processed evidence files.",
+    )
+    shared_sync.add_argument(
+        "--base-dir",
+        default=".",
+        help="Research-memory project directory. Defaults to current directory.",
+    )
+    shared_sync.add_argument(
+        "--repo-dir",
+        help="Git repository directory. Defaults to the parent of base-dir.",
+    )
+    shared_sync.add_argument("--remote", default="origin", help="Git remote to pull.")
+    shared_sync.add_argument("--branch", default="main", help="Git branch to pull.")
+    shared_sync.add_argument(
+        "--state",
+        help="Path to local shared sync state JSON. Defaults to data/shared-sync-state.json.",
+    )
+    shared_sync.add_argument(
+        "--skip-pull",
+        action="store_true",
+        help="Do not run git pull; ingest from current working tree.",
+    )
+    shared_sync.add_argument(
+        "--all",
+        action="store_true",
+        help="Consider all tracked processed evidence files, not only newly pulled files.",
+    )
+    shared_sync.add_argument(
+        "--quality-limit",
+        type=int,
+        default=1000,
+        help="Maximum documents to quality-score after ingestion.",
+    )
+    shared_sync.add_argument(
+        "--scorer-version",
+        default="deterministic_quality_v1",
+        help="Auto scorer version to record.",
+    )
+    shared_sync.add_argument(
+        "--embed-limit",
+        type=int,
+        default=500,
+        help="Maximum chunks to embed after ingestion.",
+    )
+    shared_sync.add_argument("--no-embed", action="store_true", help="Skip embeddings.")
+    shared_sync.add_argument(
+        "--batch-size",
+        type=int,
+        help="OpenAI embedding batch size. Defaults to environment/config.",
+    )
+    shared_sync.add_argument("--model", help="Embedding model. Defaults to environment/config.")
+    shared_sync.add_argument(
+        "--dimensions",
+        type=int,
+        help="Embedding dimensions. Current schema expects 1536.",
+    )
+    shared_sync.add_argument("--json", action="store_true", help="Print JSON output.")
+    shared_sync.set_defaults(func=cmd_sync_shared_evidence)
 
     search = sub.add_parser("search", help="Search document text.")
     search.add_argument("query", help="Search query.")
