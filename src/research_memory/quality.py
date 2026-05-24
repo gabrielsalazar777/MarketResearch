@@ -11,7 +11,7 @@ from .entities import extract_cashtags
 
 QUALITY_LABELS = ("noise", "low_signal", "normal", "high_signal", "must_review")
 AUTO_QUALITY_LABELS = ("noise", "low_signal", "normal")
-DEFAULT_SCORER_VERSION = "deterministic_quality_v1"
+DEFAULT_SCORER_VERSION = "deterministic_quality_v2"
 
 QUALITY_SCORE_BY_LABEL = {
     "noise": -8.0,
@@ -27,10 +27,16 @@ QUALITY_HYBRID_MULTIPLIER = {
 }
 
 JOKE_MARKER_RE = re.compile(
-    r"(?<![a-z0-9_])(lol|lmao|lmfao|haha|hahaha|rofl|kek|😂|🤣)(?![a-z0-9_])",
+    r"(?<![a-z0-9_])(lol|lmao|lmfao|haha|hahaha|rofl|kek|ㅋ{2,}|😂|🤣)(?![a-z0-9_])",
     re.IGNORECASE,
 )
 URL_RE = re.compile(r"https?://|\bwww\.", re.IGNORECASE)
+URL_TOKEN_RE = re.compile(r"https?://\S+|\bwww\.\S+", re.IGNORECASE)
+RETWEET_PREFIX_RE = re.compile(r"^\s*RT\s+@[A-Za-z0-9_]+:\s*", re.IGNORECASE)
+SOCIAL_MARKER_RE = re.compile(
+    r"(?<![a-z0-9_])(coffee|comments?|followers?|gif|restaurant|tipping|weekend)(?![a-z0-9_])",
+    re.IGNORECASE,
+)
 NUMBER_RE = re.compile(r"\d")
 
 
@@ -91,6 +97,22 @@ def has_evidence_url(document: Mapping[str, Any], text: str) -> bool:
     return bool(document.get("url") and document.get("document_type") != "tweet")
 
 
+def remove_urls(text: str) -> str:
+    return URL_TOKEN_RE.sub(" ", text)
+
+
+def signal_text_without_urls(text: str) -> str:
+    without_urls = remove_urls(text)
+    without_rt_prefix = RETWEET_PREFIX_RE.sub("", without_urls)
+    return re.sub(r"\s+", " ", without_rt_prefix).strip()
+
+
+def is_link_only_tweet(document: Mapping[str, Any], signal_text: str, has_url: bool) -> bool:
+    if document.get("document_type") != "tweet" or not has_url:
+        return False
+    return len(signal_text.split()) <= 1
+
+
 def count_positive_negative(reasons: Iterable[Dict[str, Any]]) -> tuple[int, int]:
     positive = 0
     negative = 0
@@ -105,11 +127,15 @@ def count_positive_negative(reasons: Iterable[Dict[str, Any]]) -> tuple[int, int
 def score_document_quality(document: Mapping[str, Any], *, mention_count: int = 0) -> QualityDecision:
     """Score a document with conservative deterministic rules."""
     text = str(document.get("normalized_text") or document.get("raw_text") or "")
-    word_count = len(text.split())
+    signal_text = signal_text_without_urls(text)
+    word_count = len(signal_text.split())
     has_url = has_evidence_url(document, text)
-    has_number = bool(NUMBER_RE.search(text))
+    has_number = bool(NUMBER_RE.search(remove_urls(text)))
     has_cashtag = bool(extract_cashtags(text))
     has_entity = mention_count > 0 or has_cashtag
+    is_tweet = document.get("document_type") == "tweet"
+    link_only_tweet = is_link_only_tweet(document, signal_text, has_url)
+    retweet_link_only = bool(RETWEET_PREFIX_RE.match(text)) and link_only_tweet
     reasons: list[Dict[str, Any]] = []
 
     if has_entity:
@@ -204,12 +230,55 @@ def score_document_quality(document: Mapping[str, Any], *, mention_count: int = 
                 detail=f"Found reaction marker: {joke_match.group(1).lower()}.",
             )
         )
+    if link_only_tweet:
+        reasons.append(
+            make_reason(
+                rule="link_or_media_only_tweet",
+                polarity="negative",
+                weight=-2.0,
+                detail="Tweet has little searchable text beyond a URL or media link.",
+            )
+        )
+    if retweet_link_only:
+        reasons.append(
+            make_reason(
+                rule="retweet_link_only",
+                polarity="negative",
+                weight=-1.0,
+                detail="Retweet has little searchable text beyond the shared URL.",
+            )
+        )
+    social_match = SOCIAL_MARKER_RE.search(signal_text)
+    if is_tweet and social_match and not has_entity:
+        reasons.append(
+            make_reason(
+                rule="social_or_personal_marker",
+                polarity="negative",
+                weight=-1.25,
+                detail=f"Found social/personal marker: {social_match.group(1).lower()}.",
+            )
+        )
 
     positive_count, negative_count = count_positive_negative(reasons)
     score = round(sum(float(reason["weight"]) for reason in reasons), 3)
 
-    if negative_count >= 3 and positive_count == 0:
+    if joke_match and not has_entity and word_count <= 8 and not has_number:
         label = "noise"
+        score = min(score, QUALITY_SCORE_BY_LABEL[label])
+    elif negative_count >= 3 and positive_count == 0:
+        label = "noise"
+        score = min(score, QUALITY_SCORE_BY_LABEL[label])
+    elif is_tweet and social_match and not has_entity:
+        label = "low_signal"
+        score = min(score, QUALITY_SCORE_BY_LABEL[label])
+    elif is_tweet and joke_match and not has_entity and word_count <= 20:
+        label = "low_signal"
+        score = min(score, QUALITY_SCORE_BY_LABEL[label])
+    elif is_tweet and has_url and not has_entity and word_count <= 7:
+        label = "low_signal"
+        score = min(score, QUALITY_SCORE_BY_LABEL[label])
+    elif link_only_tweet and not has_entity:
+        label = "low_signal"
         score = min(score, QUALITY_SCORE_BY_LABEL[label])
     elif negative_count >= 2 and positive_count <= 1:
         label = "low_signal"

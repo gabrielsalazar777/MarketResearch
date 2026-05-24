@@ -22,6 +22,7 @@ from .gmail import (
 )
 from .inbox import ensure_inbox_dirs, ingest_inbox
 from .migrations import apply_migrations
+from .quality import DEFAULT_SCORER_VERSION
 from .shared_sync import result_to_dict, sync_shared_processed_evidence
 from .store import (
     create_theme,
@@ -565,7 +566,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     score.add_argument(
         "--scorer-version",
-        default="deterministic_quality_v1",
+        default=DEFAULT_SCORER_VERSION,
         help="Auto scorer version to record.",
     )
     score.add_argument(
@@ -701,7 +702,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     shared_sync.add_argument(
         "--scorer-version",
-        default="deterministic_quality_v1",
+        default=DEFAULT_SCORER_VERSION,
         help="Auto scorer version to record.",
     )
     shared_sync.add_argument(
