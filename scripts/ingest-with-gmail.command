@@ -37,16 +37,32 @@ if [ -z "$PYTHON_BIN" ]; then
   exit 1
 fi
 
+if [ "${RESEARCH_MEMORY_ALLOW_CUSTOM_DB:-0}" != "1" ]; then
+  export RESEARCH_MEMORY_DATABASE_URL="postgresql://research_memory:research_memory@localhost:54329/research_memory"
+fi
+echo "Using Research Memory DB: ${RESEARCH_MEMORY_DATABASE_URL}"
+
+DB_IMAGE="marketresearch/research-memory-db:pg16-pgvector-age"
+COMPOSE_BUILD_ARGS=()
+if [ "${RESEARCH_MEMORY_REBUILD_DB:-0}" = "1" ]; then
+  echo "Rebuilding the Research Memory DB image because RESEARCH_MEMORY_REBUILD_DB=1."
+  COMPOSE_BUILD_ARGS=(--build)
+elif ! docker image inspect "$DB_IMAGE" >/dev/null 2>&1; then
+  echo "First-time setup: building the Research Memory DB image. This may download Docker packages once."
+  COMPOSE_BUILD_ARGS=(--build)
+else
+  echo "Starting local DB without rebuilding the image. Set RESEARCH_MEMORY_REBUILD_DB=1 to rebuild."
+fi
+
 if command -v docker-compose >/dev/null 2>&1; then
   export DOCKER_CONFIG="${TMPDIR:-/tmp}/marketresearch-docker-config"
   mkdir -p "$DOCKER_CONFIG"
   if [ ! -f "$DOCKER_CONFIG/config.json" ]; then
     printf '{"auths":{}}\n' > "$DOCKER_CONFIG/config.json"
   fi
-  docker pull pgvector/pgvector:pg16-trixie || true
-  docker-compose up -d
+  docker-compose up -d "${COMPOSE_BUILD_ARGS[@]}"
 else
-  docker compose up -d
+  docker compose up -d "${COMPOSE_BUILD_ARGS[@]}"
 fi
 
 if [ ! -d ".venv" ]; then
@@ -60,6 +76,7 @@ if sys.version_info < (3, 10):
     raise SystemExit("Existing .venv is older than Python 3.10. Delete .venv and rerun.")
 PY
 python -m pip install -e .
+research-memory db-health
 
 if [ -n "$RESEARCH_MEMORY_GMAIL_QUERY" ]; then
   GMAIL_QUERY="$RESEARCH_MEMORY_GMAIL_QUERY"
@@ -97,6 +114,10 @@ QUALITY_LIMIT="${RESEARCH_MEMORY_QUALITY_LIMIT:-1000}"
 echo ""
 echo "Scoring document quality with limit ${QUALITY_LIMIT}..."
 research-memory score-quality --limit "$QUALITY_LIMIT"
+
+echo ""
+echo "Syncing graph projection..."
+research-memory graph-sync
 
 EMBED_LIMIT="${RESEARCH_MEMORY_EMBED_LIMIT:-500}"
 if python - <<'PY'

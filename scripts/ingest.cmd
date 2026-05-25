@@ -39,6 +39,11 @@ if "%PYTHON_CMD%"=="" (
   exit /b 1
 )
 
+if not "%RESEARCH_MEMORY_ALLOW_CUSTOM_DB%"=="1" (
+  set "RESEARCH_MEMORY_DATABASE_URL=postgresql://research_memory:research_memory@localhost:54329/research_memory"
+)
+echo Using Research Memory DB: %RESEARCH_MEMORY_DATABASE_URL%
+
 if not exist "inbox\tweets" mkdir "inbox\tweets"
 if not exist "inbox\articles" mkdir "inbox\articles"
 if not exist "inbox\pdfs" mkdir "inbox\pdfs"
@@ -52,15 +57,29 @@ if not exist "data\failed\articles" mkdir "data\failed\articles"
 if not exist "data\failed\pdfs" mkdir "data\failed\pdfs"
 if not exist "data\failed\newsletters" mkdir "data\failed\newsletters"
 
+set "DB_IMAGE=marketresearch/research-memory-db:pg16-pgvector-age"
+set "COMPOSE_BUILD_ARGS="
+if "%RESEARCH_MEMORY_REBUILD_DB%"=="1" (
+  echo Rebuilding the Research Memory DB image because RESEARCH_MEMORY_REBUILD_DB=1.
+  set "COMPOSE_BUILD_ARGS=--build"
+) else (
+  docker image inspect "%DB_IMAGE%" >nul 2>nul
+  if errorlevel 1 (
+    echo First-time setup: building the Research Memory DB image. This may download Docker packages once.
+    set "COMPOSE_BUILD_ARGS=--build"
+  ) else (
+    echo Starting local DB without rebuilding the image. Set RESEARCH_MEMORY_REBUILD_DB=1 to rebuild.
+  )
+)
+
 where docker-compose >nul 2>nul
 if errorlevel 1 (
-  docker compose up -d
+  docker compose up -d %COMPOSE_BUILD_ARGS%
 ) else (
   set "DOCKER_CONFIG=%TEMP%\marketresearch-docker-config"
   if not exist "%DOCKER_CONFIG%" mkdir "%DOCKER_CONFIG%"
   if not exist "%DOCKER_CONFIG%\config.json" > "%DOCKER_CONFIG%\config.json" echo {"auths":{}}
-  docker pull pgvector/pgvector:pg16-trixie
-  docker-compose up -d
+  docker-compose up -d %COMPOSE_BUILD_ARGS%
 )
 if errorlevel 1 goto fail
 
@@ -81,6 +100,9 @@ if errorlevel 1 (
 python -m pip install -e .
 if errorlevel 1 goto fail
 
+research-memory db-health
+if errorlevel 1 goto fail
+
 research-memory ingest-inbox
 if errorlevel 1 goto fail
 
@@ -89,6 +111,11 @@ if "%QUALITY_LIMIT%"=="" set "QUALITY_LIMIT=1000"
 echo.
 echo Scoring document quality with limit %QUALITY_LIMIT%...
 research-memory score-quality --limit %QUALITY_LIMIT%
+if errorlevel 1 goto fail
+
+echo.
+echo Syncing graph projection...
+research-memory graph-sync
 if errorlevel 1 goto fail
 
 set "EMBED_LIMIT=%RESEARCH_MEMORY_EMBED_LIMIT%"

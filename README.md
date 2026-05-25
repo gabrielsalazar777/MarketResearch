@@ -2,7 +2,7 @@
 
 Local research evidence memory for MarketResearch.
 
-It ingests tweets, Markdown articles, PDFs, and Gmail-downloaded newsletter emails into a local Postgres + pgvector database so Gabe and AI agents can search prior evidence, ask about tickers/themes, and keep research context across days.
+It ingests tweets, Markdown articles, PDFs, and Gmail-downloaded newsletter emails into a local Postgres database with pgvector and Apache AGE so Gabe and AI agents can search prior evidence, ask about tickers/themes, traverse graph relationships, and keep research context across days.
 
 This is **not** a trading bot, alert engine, or execution system. It stores and retrieves research evidence.
 
@@ -67,7 +67,9 @@ Or double-click `ingest.cmd`.
 
 The script will:
 
-- start local Postgres + pgvector through Docker;
+- start local Postgres + pgvector + Apache AGE through Docker;
+- build the custom DB image only on first setup, or when `RESEARCH_MEMORY_REBUILD_DB=1` is set;
+- force the local Docker database at `localhost:54329` unless `RESEARCH_MEMORY_ALLOW_CUSTOM_DB=1` is set;
 - create the Python virtual environment if needed;
 - install the local package;
 - apply database migrations;
@@ -76,6 +78,7 @@ The script will:
 - move successful processed artifacts to `data/processed/`;
 - move failed files to `data/failed/` with an error note;
 - score document quality;
+- sync the graph projection;
 - embed missing chunks if `OPENAI_KEY` or `OPENAI_API_KEY` is configured.
 
 ### Optional OpenAI Key
@@ -249,6 +252,30 @@ Pull shared processed evidence from GitHub and ingest it locally:
 research-memory sync-shared-evidence
 ```
 
+Rebuild the Apache AGE graph projection from relational truth:
+
+```bash
+research-memory graph-sync
+```
+
+Inspect an entity/theme/document neighborhood:
+
+```bash
+research-memory graph-neighborhood entity AMD --depth 2
+```
+
+Add a ticker to a theme:
+
+```bash
+research-memory theme-add-ticker "AI buildout" AMD --status proposed --reason "Manual research grouping."
+```
+
+List theme members:
+
+```bash
+research-memory theme-members "AI buildout"
+```
+
 Score document quality:
 
 ```bash
@@ -274,13 +301,13 @@ Use this only when debugging or when an agent needs a precise setup path.
 macOS:
 
 ```bash
-cd research-memory && docker compose up -d && python3 -m venv .venv && . .venv/bin/activate && python -m pip install -e . && research-memory migrate
+cd research-memory && docker compose up -d --build && python3 -m venv .venv && . .venv/bin/activate && python -m pip install -e . && research-memory migrate
 ```
 
 Windows PowerShell:
 
 ```powershell
-cd research-memory; docker compose up -d; py -3.12 -m venv .venv; .\.venv\Scripts\Activate.ps1; python -m pip install -e .; research-memory migrate
+cd research-memory; docker compose up -d --build; py -3.12 -m venv .venv; .\.venv\Scripts\Activate.ps1; python -m pip install -e .; research-memory migrate
 ```
 
 If PowerShell blocks venv activation, run:
@@ -291,7 +318,7 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 
 ## What Exists
 
-- Local Postgres + pgvector through Docker Compose.
+- Local Postgres + pgvector + Apache AGE through Docker Compose.
 - SQL migrations.
 - Python CLI named `research-memory`.
 - Inbox ingestion for tweets, Markdown, PDFs, and `.eml` newsletters.
@@ -305,6 +332,9 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 - Normalized searchable text.
 - Timestamp derivation for Markdown/PDF files.
 - Source-account, ticker, theme, text, and hybrid search queries.
+- Hierarchical parent/child retrieval with matched chunk metadata, sibling chunk context, and optional full-document context.
+- Rebuildable Apache AGE graph projection for source, document, chunk, entity, and theme traversal.
+- Explicit `research_edges` for human/auto/LLM-ready graph relationships with evidence provenance.
 - Append-only quality scoring with manual overrides.
 - Optional OpenAI embeddings using `text-embedding-3-small`.
 
@@ -312,13 +342,17 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 
 `documents` are the original evidence objects: one tweet, one article, one PDF, or one newsletter email.
 
-`document_chunks` are searchable slices of each document. Tweets are usually one chunk. Long articles and PDFs become multiple chunks.
+`document_chunks` are searchable slices of each document. Tweets are one chunk today. Long newsletters, articles, and PDFs become multiple chunks.
 
 `sources` identify where evidence came from, such as an X account, article source, PDF file, or newsletter sender.
 
 `entities`, `entity_aliases`, and `entity_mentions` support ticker/entity lookup. Current v1 extraction is basic and should expand in the entity/alias phase.
 
 `themes`, `theme_aliases`, and `theme_memberships` support proposed/canonical research themes. Gabe must approve canonical themes.
+
+`research_edges` stores explicit graph relationships that do not naturally fit existing mention or theme-membership tables. Mechanical evidence facts can be active immediately; inferred research relationships should stay proposed until Gabe promotes them.
+
+Apache AGE stores a rebuildable graph projection named `research_memory`. It is not the source of truth; rerun `research-memory graph-sync` whenever the projection needs to be refreshed.
 
 `document_quality_events` is append-only. It stores auto, LLM, or human quality labels without deleting raw evidence.
 
@@ -439,6 +473,12 @@ If the database is unreachable, from `` run:
 docker compose up -d
 ```
 
+If the custom database image is missing or intentionally needs to be rebuilt after a DB-image change, run:
+
+```bash
+RESEARCH_MEMORY_REBUILD_DB=1 ./ingest.command
+```
+
 If `psql` is not installed locally, use the container:
 
 ```bash
@@ -457,10 +497,10 @@ Then:
 docker compose exec db psql -U research_memory -d research_memory -c "ALTER DATABASE research_memory REFRESH COLLATION VERSION;"
 ```
 
-If Docker Desktop hangs while pulling the pgvector image because of credential helper issues, macOS agents can use:
+If Docker Desktop hangs while pulling/building the database image because of credential helper issues, macOS agents can use:
 
 ```bash
-mkdir -p /tmp/marketresearch-docker-config && printf '{"auths":{}}\n' > /tmp/marketresearch-docker-config/config.json && DOCKER_CONFIG=/tmp/marketresearch-docker-config docker pull pgvector/pgvector:pg16-trixie && DOCKER_CONFIG=/tmp/marketresearch-docker-config docker compose up -d
+mkdir -p /tmp/marketresearch-docker-config && printf '{"auths":{}}\n' > /tmp/marketresearch-docker-config/config.json && DOCKER_CONFIG=/tmp/marketresearch-docker-config docker compose up -d
 ```
 
 ## Agent Orientation
@@ -477,6 +517,7 @@ Start here before changing code:
 - One-click macOS shared-evidence sync script: `sync-shared-evidence.command`
 - One-click Windows shared-evidence sync script: `sync-shared-evidence.cmd`
 - Docker service: `docker-compose.yml`
+- Custom DB image build: `docker/Dockerfile.db`
 - Planning docs: `agents/`
 
 Important implementation boundaries:

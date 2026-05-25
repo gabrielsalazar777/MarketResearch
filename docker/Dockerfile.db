@@ -1,0 +1,48 @@
+ARG PGVECTOR_IMAGE=pgvector/pgvector:pg16-trixie
+
+FROM ${PGVECTOR_IMAGE} AS age-builder
+
+ARG AGE_VERSION=1.6.0
+ARG AGE_SHA512=1e0a434d53d669e5d067721e1eba8c3c3c2ae072709d5f90783beeba6f5e88f592fa5d8808d621b720c22edfe8c698baa9b0adb9c7b4e3e2a83e7a753bd795c8
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+      bison \
+      build-essential \
+      ca-certificates \
+      curl \
+      flex \
+      postgresql-server-dev-16 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /tmp
+RUN curl -fsSLO "https://downloads.apache.org/age/PG16/${AGE_VERSION}/apache-age-${AGE_VERSION}-src.tar.gz" \
+    && echo "${AGE_SHA512}  apache-age-${AGE_VERSION}-src.tar.gz" | sha512sum -c - \
+    && mkdir apache-age \
+    && tar -xzf "apache-age-${AGE_VERSION}-src.tar.gz" -C apache-age --strip-components=1 \
+    && make -C apache-age PG_CONFIG=/usr/lib/postgresql/16/bin/pg_config install
+
+FROM ${PGVECTOR_IMAGE}
+
+LABEL org.opencontainers.image.title="MarketResearch Research Memory Postgres"
+LABEL org.opencontainers.image.description="Postgres 16 with pgvector and Apache AGE for Research Memory"
+LABEL org.opencontainers.image.source="https://github.com/gabrielsalazar777/marketresearch"
+
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get purge -y --auto-remove \
+      dirmngr \
+      gnupg \
+      gnupg-l10n \
+      gpg \
+      gpg-agent \
+      gpgconf \
+      gpgsm \
+      libexpat1 \
+    && apt-get autoremove -y \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=age-builder /usr/lib/postgresql/16/lib/age.so /usr/lib/postgresql/16/lib/age.so
+COPY --from=age-builder /usr/share/postgresql/16/extension/age* /usr/share/postgresql/16/extension/
+COPY --from=age-builder /usr/lib/postgresql/16/lib/bitcode/age /usr/lib/postgresql/16/lib/bitcode/age
+COPY --from=age-builder /usr/lib/postgresql/16/lib/bitcode/age.index.bc /usr/lib/postgresql/16/lib/bitcode/age.index.bc

@@ -1,6 +1,9 @@
 services:
   db:
-    image: pgvector/pgvector:pg16-trixie
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.db
+    image: marketresearch/research-memory-db:pg16-pgvector-age
     container_name: marketresearch-research-memory-db
     environment:
       POSTGRES_DB: research_memory

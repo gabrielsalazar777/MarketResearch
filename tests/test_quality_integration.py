@@ -10,6 +10,14 @@ from psycopg.rows import dict_row
 
 from research_memory.config import database_url
 from research_memory.embeddings import embedding_to_pgvector
+from research_memory.graph import (
+    add_research_edge,
+    add_theme_ticker_membership,
+    graph_neighborhood,
+    mark_research_edge,
+    resolve_node,
+    sync_age_graph,
+)
 from research_memory.migrations import migration_files
 from research_memory.store import (
     create_theme,
@@ -61,7 +69,9 @@ def insert_test_document(
     text: str,
     source_document_id: str,
     posted_at: datetime,
+    document_type: str = "tweet",
     title: str | None = None,
+    chunks: list[str] | None = None,
     quality_label: str | None = None,
     embedding: list[float] | None = None,
 ) -> int:
@@ -81,10 +91,11 @@ def insert_test_document(
               document_type, source_id, source_document_id, title, raw_text,
               normalized_text, posted_at, raw_payload, content_hash
             )
-            VALUES ('tweet', %s, %s, %s, %s, %s, %s, '{}'::jsonb, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, '{}'::jsonb, %s)
             RETURNING id
             """,
             (
+                document_type,
                 source_id,
                 source_document_id,
                 title or f"Doc {source_document_id}",
@@ -95,14 +106,16 @@ def insert_test_document(
             ),
         )
         document_id = int(cur.fetchone()["id"])
+        chunk_texts = chunks or [text]
         if embedding is None:
-            cur.execute(
-                """
-                INSERT INTO document_chunks (document_id, chunk_index, text, token_count)
-                VALUES (%s, 0, %s, %s)
-                """,
-                (document_id, text, len(text.split())),
-            )
+            for index, chunk_text in enumerate(chunk_texts):
+                cur.execute(
+                    """
+                    INSERT INTO document_chunks (document_id, chunk_index, text, token_count)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (document_id, index, chunk_text, len(chunk_text.split())),
+                )
         else:
             cur.execute(
                 """
@@ -216,6 +229,77 @@ def test_search_matches_document_titles(pg_conn):
     assert results[0]["title"] == "Markets Daily: Nvidia and the red-hot chip rally"
 
 
+def test_search_adds_neighbor_chunks_for_long_form_documents(pg_conn):
+    document_id = insert_test_document(
+        pg_conn,
+        document_type="newsletter_email",
+        title="Long form SpaceX context",
+        text="intro chunk\n\nSpaceX catalyst detail\n\nclosing chunk",
+        chunks=[
+            "intro macro context before the match",
+            "SpaceX catalyst detail about supply chain and launch cadence",
+            "closing valuation context after the match",
+        ],
+        source_document_id="long-context",
+        posted_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        quality_label="normal",
+    )
+
+    results = search_documents_window(pg_conn, "SpaceX catalyst", limit=1)
+
+    assert results[0]["document_id"] == document_id
+    assert results[0]["matched_chunk_index"] == 1
+    assert results[0]["chunk_count"] == 3
+    assert results[0]["context_before"][0]["chunk_index"] == 0
+    assert results[0]["context_after"][0]["chunk_index"] == 2
+
+
+def test_search_context_does_not_use_next_tweet_as_neighbor(pg_conn):
+    document_id = insert_test_document(
+        pg_conn,
+        text="unique alpha tweet",
+        source_document_id="tweet-context-one",
+        posted_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        quality_label="normal",
+    )
+    insert_test_document(
+        pg_conn,
+        text="chronologically adjacent but unrelated tweet",
+        source_document_id="tweet-context-two",
+        posted_at=datetime(2026, 5, 20, 1, tzinfo=timezone.utc),
+        quality_label="normal",
+    )
+
+    results = search_documents_window(pg_conn, "unique alpha", limit=1)
+
+    assert results[0]["document_id"] == document_id
+    assert results[0]["chunk_count"] == 1
+    assert "context_before" not in results[0]
+    assert "context_after" not in results[0]
+
+
+def test_search_full_document_returns_all_parent_chunks(pg_conn):
+    document_id = insert_test_document(
+        pg_conn,
+        document_type="article_markdown",
+        text="first chunk\n\nsecond alpha chunk",
+        chunks=["first chunk", "second alpha chunk"],
+        source_document_id="full-document",
+        posted_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        quality_label="normal",
+    )
+
+    results = search_documents_window(
+        pg_conn,
+        "alpha",
+        limit=1,
+        full_document=True,
+    )
+
+    assert results[0]["document_id"] == document_id
+    assert [chunk["chunk_index"] for chunk in results[0]["full_document_chunks"]] == [0, 1]
+
+
 def test_theme_excludes_noise_by_default_and_can_include_it(pg_conn):
     noise_id = insert_test_document(
         pg_conn,
@@ -263,3 +347,81 @@ def test_semantic_search_downranks_noise_with_pgvector(pg_conn):
     results = semantic_search_documents(pg_conn, query_vector=query_vector, limit=2)
 
     assert [result["document_id"] for result in results] == [normal_id, noise_id]
+
+
+def test_theme_membership_appears_in_graph_neighborhood(pg_conn):
+    add_theme_ticker_membership(
+        pg_conn,
+        theme_name="AI buildout",
+        ticker="AMD",
+        status="canonical",
+        reason="Manual test membership.",
+    )
+
+    neighborhood = graph_neighborhood(pg_conn, node_type="entity", identifier="AMD", depth=1)
+
+    assert any(node["name"] == "AI buildout" for node in neighborhood["nodes"])
+    assert any(
+        edge["relationship_type"] == "BELONGS_TO_THEME"
+        and edge["status"] == "canonical"
+        for edge in neighborhood["edges"]
+    )
+
+
+def test_research_edge_add_and_mark_respects_status(pg_conn):
+    add_theme_ticker_membership(pg_conn, theme_name="Optical networking", ticker="AVGO")
+    entity = resolve_node(pg_conn, "entity", "AVGO")
+    theme = resolve_node(pg_conn, "theme", "Optical networking")
+
+    edge_id = add_research_edge(
+        pg_conn,
+        from_ref=entity,
+        relationship_type="benefits_from",
+        to_ref=theme,
+        status="proposed",
+        confidence=0.7,
+        reason="Manual hypothesis under review.",
+        created_by="pytest",
+    )
+    mark_research_edge(pg_conn, edge_id, status="canonical")
+
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT status FROM research_edges WHERE id = %s", (edge_id,))
+        assert cur.fetchone()["status"] == "canonical"
+
+
+def test_graph_sync_projects_relational_truth_into_age(pg_conn):
+    add_theme_ticker_membership(
+        pg_conn,
+        theme_name="Semiconductors",
+        ticker="NVDA",
+        status="canonical",
+        reason="Manual test membership.",
+    )
+
+    graph_name = "research_memory_pytest"
+    try:
+        result = sync_age_graph(pg_conn, graph_name=graph_name)
+
+        assert result.nodes_created >= 2
+        assert result.edges_created >= 1
+        with pg_conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT * FROM ag_catalog.cypher(
+                  'research_memory_pytest',
+                  $$ MATCH (n) RETURN count(n) $$
+                ) AS (nodes agtype)
+                """
+            )
+            assert int(str(cur.fetchone()["nodes"])) == result.nodes_created
+    finally:
+        with pg_conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT ag_catalog.drop_graph(%s, true)
+                WHERE EXISTS (SELECT 1 FROM ag_catalog.ag_graph WHERE name = %s)
+                """,
+                (graph_name, graph_name),
+            )
+        pg_conn.commit()

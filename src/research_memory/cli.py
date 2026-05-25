@@ -20,6 +20,15 @@ from .gmail import (
     DEFAULT_GMAIL_QUERY,
     sync_gmail_newsletters,
 )
+from .graph import (
+    add_research_edge,
+    add_theme_ticker_membership,
+    graph_neighborhood,
+    mark_research_edge,
+    resolve_node,
+    sync_age_graph,
+    theme_members,
+)
 from .inbox import ensure_inbox_dirs, ingest_inbox
 from .migrations import apply_migrations
 from .quality import DEFAULT_SCORER_VERSION
@@ -65,6 +74,9 @@ def print_results(results: Iterable[Dict[str, Any]]) -> None:
             print(f"   matched: {result['matched']}")
         if result.get("location"):
             print(f"   location: {result['location']}")
+        if result.get("matched_chunk_index") is not None:
+            chunk_count = result.get("chunk_count") or "?"
+            print(f"   chunk: {result['matched_chunk_index']} of {chunk_count}")
         if result.get("semantic_distance") is not None:
             print(f"   semantic_distance: {result['semantic_distance']:.4f}")
         if result.get("quality_label"):
@@ -77,6 +89,12 @@ def print_results(results: Iterable[Dict[str, Any]]) -> None:
         if result.get("url"):
             print(f"   url: {result['url']}")
         print(f"   snippet: {result.get('snippet') or ''}")
+        if result.get("context_before") or result.get("context_after"):
+            before_count = len(result.get("context_before") or [])
+            after_count = len(result.get("context_after") or [])
+            print(f"   context: {before_count} before, {after_count} after")
+        if result.get("full_document_chunks"):
+            print(f"   full_document_chunks: {len(result['full_document_chunks'])}")
     if not found:
         print("No results.")
 
@@ -85,6 +103,17 @@ def add_common_result_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--limit", type=int, default=10, help="Maximum results to return.")
     parser.add_argument("--since", help="Only include documents at or after this timestamp/date.")
     parser.add_argument("--until", help="Only include documents at or before this timestamp/date.")
+    parser.add_argument(
+        "--context-window",
+        type=int,
+        default=1,
+        help="Sibling chunks to include around each matched chunk for long-form documents.",
+    )
+    parser.add_argument(
+        "--full-document",
+        action="store_true",
+        help="Return all chunks for each matched parent document.",
+    )
     parser.add_argument("--json", action="store_true", help="Print JSON output.")
 
 
@@ -350,6 +379,7 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
             scorer_version=args.scorer_version,
             rescore=False,
         )
+        graph_result = sync_age_graph(conn)
         conn.commit()
     embedding_payload: Dict[str, Any] = {"status": "skipped", "reason": "disabled"}
     if not args.no_embed:
@@ -374,6 +404,7 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
     payload = {
         "shared_evidence": result_to_dict(result),
         "quality": quality_result.__dict__,
+        "graph": asdict(graph_result),
         "embeddings": embedding_payload,
     }
     if args.json:
@@ -396,6 +427,10 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
             "Quality scoring: "
             f"{quality_result.events_inserted} event(s), labels={quality_result.labels}"
         )
+        print(
+            "Graph sync: "
+            f"{graph_result.nodes_created} nodes, {graph_result.edges_created} edges."
+        )
         if embedding_payload["status"] == "ok":
             print(
                 "Embeddings: "
@@ -415,6 +450,8 @@ def cmd_search(args: argparse.Namespace) -> int:
             limit=args.limit,
             since=parse_datetime_arg(args.since),
             until=parse_datetime_arg(args.until),
+            context_window=args.context_window,
+            full_document=args.full_document,
         )
     print_json(results) if args.json else print_results(results)
     return 0
@@ -433,6 +470,8 @@ def cmd_hybrid_search(args: argparse.Namespace) -> int:
             limit=args.limit,
             since=parse_datetime_arg(args.since),
             until=parse_datetime_arg(args.until),
+            context_window=args.context_window,
+            full_document=args.full_document,
         )
     print_json(results) if args.json else print_results(results)
     return 0
@@ -446,6 +485,8 @@ def cmd_source(args: argparse.Namespace) -> int:
             limit=args.limit,
             since=parse_datetime_arg(args.since),
             until=parse_datetime_arg(args.until),
+            context_window=args.context_window,
+            full_document=args.full_document,
         )
     print_json(results) if args.json else print_results(results)
     return 0
@@ -459,6 +500,8 @@ def cmd_ticker(args: argparse.Namespace) -> int:
             limit=args.limit,
             since=parse_datetime_arg(args.since),
             until=parse_datetime_arg(args.until),
+            context_window=args.context_window,
+            full_document=args.full_document,
         )
     print_json(results) if args.json else print_results(results)
     return 0
@@ -500,8 +543,111 @@ def cmd_theme(args: argparse.Namespace) -> int:
             since=parse_datetime_arg(args.since),
             until=parse_datetime_arg(args.until),
             include_noise=args.include_noise,
+            context_window=args.context_window,
+            full_document=args.full_document,
         )
     print_json(results) if args.json else print_results(results)
+    return 0
+
+
+def cmd_graph_sync(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        result = sync_age_graph(conn)
+    payload = asdict(result)
+    if args.json:
+        print_json(payload)
+    else:
+        print(
+            "Graph sync complete: "
+            f"{result.nodes_created} nodes and {result.edges_created} edges "
+            f"projected into AGE graph {result.graph_name}."
+        )
+    return 0
+
+
+def cmd_graph_neighborhood(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        result = graph_neighborhood(
+            conn,
+            node_type=args.node_type,
+            identifier=args.identifier,
+            depth=args.depth,
+        )
+    if args.json:
+        print_json(result)
+    else:
+        print_graph_neighborhood(result)
+    return 0
+
+
+def print_graph_neighborhood(result: Dict[str, Any]) -> None:
+    start = result["start"]
+    print(f"Start: {start['node_key']} | {start['name']}")
+    print(f"Nodes: {len(result['nodes'])}")
+    for edge in result["edges"]:
+        print(
+            "- "
+            f"{edge['from_node_key']} -[{edge['relationship_type']}:{edge['status']}]-> "
+            f"{edge['to_node_key']}"
+        )
+
+
+def cmd_graph_edge_add(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        from_ref = resolve_node(conn, args.from_type, args.from_identifier)
+        to_ref = resolve_node(conn, args.to_type, args.to_identifier)
+        edge_id = add_research_edge(
+            conn,
+            from_ref=from_ref,
+            relationship_type=args.relationship_type,
+            to_ref=to_ref,
+            status=args.status,
+            confidence=args.confidence,
+            evidence_document_id=args.evidence_document,
+            evidence_chunk_id=args.evidence_chunk,
+            creator_kind=args.creator_kind,
+            extractor_version=args.extractor_version,
+            reason=args.reason,
+            created_by=args.created_by,
+        )
+    print(f"Research edge {edge_id}: {from_ref.node_key} -[{args.relationship_type}]-> {to_ref.node_key}")
+    return 0
+
+
+def cmd_graph_edge_mark(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        edge_id = mark_research_edge(conn, args.edge_id, status=args.status)
+    print(f"Research edge {edge_id}: status -> {args.status}")
+    return 0
+
+
+def cmd_theme_add_ticker(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        result = add_theme_ticker_membership(
+            conn,
+            theme_name=args.theme,
+            ticker=args.ticker,
+            status=args.status,
+            reason=args.reason,
+        )
+    print(
+        "Theme membership "
+        f"{result['membership_id']}: {args.ticker.upper()} -> {args.theme} ({args.status})"
+    )
+    return 0
+
+
+def cmd_theme_members(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        members = theme_members(conn, args.theme)
+    if args.json:
+        print_json(members)
+    else:
+        for member in members:
+            ticker = member.get("ticker") or member["canonical_name"]
+            print(f"{ticker} [{member['status']}] {member.get('reason') or ''}".rstrip())
+        if not members:
+            print("No theme members.")
     return 0
 
 
@@ -792,6 +938,78 @@ def build_parser() -> argparse.ArgumentParser:
         help="Include documents currently labeled noise.",
     )
     theme.set_defaults(func=cmd_theme)
+
+    graph_sync = sub.add_parser("graph-sync", help="Rebuild the Apache AGE graph projection.")
+    graph_sync.add_argument("--json", action="store_true", help="Print JSON output.")
+    graph_sync.set_defaults(func=cmd_graph_sync)
+
+    graph_neighborhood_cmd = sub.add_parser(
+        "graph-neighborhood",
+        help="Show graph neighbors around a source, document, chunk, entity, or theme.",
+    )
+    graph_neighborhood_cmd.add_argument(
+        "node_type",
+        choices=["source", "document", "chunk", "entity", "theme"],
+        help="Starting graph node type.",
+    )
+    graph_neighborhood_cmd.add_argument("identifier", help="Node id, ticker, handle, or name.")
+    graph_neighborhood_cmd.add_argument("--depth", type=int, default=2, help="Traversal depth.")
+    graph_neighborhood_cmd.add_argument("--json", action="store_true", help="Print JSON output.")
+    graph_neighborhood_cmd.set_defaults(func=cmd_graph_neighborhood)
+
+    graph_edge = sub.add_parser("graph-edge", help="Add or mark explicit research edges.")
+    graph_edge_sub = graph_edge.add_subparsers(dest="graph_edge_command", required=True)
+    graph_edge_add = graph_edge_sub.add_parser("add", help="Add an explicit graph edge.")
+    graph_edge_add.add_argument("from_type", choices=["source", "document", "chunk", "entity", "theme"])
+    graph_edge_add.add_argument("from_identifier")
+    graph_edge_add.add_argument("relationship_type")
+    graph_edge_add.add_argument("to_type", choices=["source", "document", "chunk", "entity", "theme"])
+    graph_edge_add.add_argument("to_identifier")
+    graph_edge_add.add_argument(
+        "--status",
+        choices=["active", "proposed", "canonical", "rejected"],
+        default="proposed",
+    )
+    graph_edge_add.add_argument("--confidence", type=float, default=1.0)
+    graph_edge_add.add_argument("--reason")
+    graph_edge_add.add_argument("--evidence-document", type=int)
+    graph_edge_add.add_argument("--evidence-chunk", type=int)
+    graph_edge_add.add_argument(
+        "--creator-kind",
+        choices=["system", "auto", "human", "llm"],
+        default="human",
+    )
+    graph_edge_add.add_argument("--extractor-version", default="manual_v1")
+    graph_edge_add.add_argument("--created-by")
+    graph_edge_add.set_defaults(func=cmd_graph_edge_add)
+
+    graph_edge_mark = graph_edge_sub.add_parser("mark", help="Change a graph edge status.")
+    graph_edge_mark.add_argument("edge_id", type=int)
+    graph_edge_mark.add_argument(
+        "--status",
+        choices=["active", "proposed", "canonical", "rejected"],
+        required=True,
+    )
+    graph_edge_mark.set_defaults(func=cmd_graph_edge_mark)
+
+    theme_add_ticker = sub.add_parser(
+        "theme-add-ticker",
+        help="Add or update a ticker membership for a theme.",
+    )
+    theme_add_ticker.add_argument("theme")
+    theme_add_ticker.add_argument("ticker")
+    theme_add_ticker.add_argument(
+        "--status",
+        choices=["proposed", "canonical", "rejected"],
+        default="proposed",
+    )
+    theme_add_ticker.add_argument("--reason")
+    theme_add_ticker.set_defaults(func=cmd_theme_add_ticker)
+
+    theme_members_cmd = sub.add_parser("theme-members", help="List ticker members for a theme.")
+    theme_members_cmd.add_argument("theme")
+    theme_members_cmd.add_argument("--json", action="store_true", help="Print JSON output.")
+    theme_members_cmd.set_defaults(func=cmd_theme_members)
 
     return parser
 

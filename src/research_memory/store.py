@@ -1348,6 +1348,12 @@ def ingest_pdf_file(conn: Connection, path: Path) -> IngestionResult:
 def row_to_result(row: DictRow, *, reason: str, directness: str, matched: Optional[str]) -> Dict[str, Any]:
     values = dict(row)
     chunk_metadata = values.get("chunk_metadata") or {}
+    matched_chunk_id = values.get("chunk_id")
+    if matched_chunk_id is None:
+        matched_chunk_id = values.get("matched_chunk_id")
+    matched_chunk_index = values.get("chunk_index")
+    if matched_chunk_index is None:
+        matched_chunk_index = values.get("matched_chunk_index")
     result = {
         "document_id": values["id"],
         "source_document_id": values["source_document_id"],
@@ -1362,6 +1368,12 @@ def row_to_result(row: DictRow, *, reason: str, directness: str, matched: Option
         "directness": directness,
         "matched": matched,
     }
+    if matched_chunk_id is not None:
+        result["matched_chunk_id"] = int(matched_chunk_id)
+    if matched_chunk_index is not None:
+        result["matched_chunk_index"] = int(matched_chunk_index)
+    if values.get("chunk_count") is not None:
+        result["chunk_count"] = int(values["chunk_count"])
     if values.get("quality_label") is not None:
         result["quality_label"] = values["quality_label"]
         result["quality_score"] = float(values["quality_score"] or 0)
@@ -1377,6 +1389,86 @@ def row_to_result(row: DictRow, *, reason: str, directness: str, matched: Option
     return result
 
 
+def attach_chunk_context(
+    conn: Connection,
+    results: List[Dict[str, Any]],
+    *,
+    context_window: int = 1,
+    full_document: bool = False,
+) -> List[Dict[str, Any]]:
+    if not results or (context_window <= 0 and not full_document):
+        return results
+    document_ids = sorted({int(result["document_id"]) for result in results})
+    chunks_by_document = fetch_chunks_for_documents(conn, document_ids)
+    for result in results:
+        chunks = chunks_by_document.get(int(result["document_id"]), [])
+        if not chunks:
+            continue
+        if full_document:
+            result["full_document_chunks"] = chunks
+            continue
+        matched_index = result.get("matched_chunk_index")
+        if matched_index is None:
+            continue
+        before, after = sibling_context_chunks(
+            chunks,
+            matched_index=int(matched_index),
+            context_window=context_window,
+        )
+        if before:
+            result["context_before"] = before
+        if after:
+            result["context_after"] = after
+    return results
+
+
+def fetch_chunks_for_documents(conn: Connection, document_ids: List[int]) -> Dict[int, List[Dict[str, Any]]]:
+    if not document_ids:
+        return {}
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, document_id, chunk_index, text, metadata
+            FROM document_chunks
+            WHERE document_id = ANY(%s)
+            ORDER BY document_id, chunk_index
+            """,
+            (document_ids,),
+        )
+        rows = cur.fetchall()
+    chunks_by_document: Dict[int, List[Dict[str, Any]]] = {}
+    for row in rows:
+        chunk = {
+            "chunk_id": int(row["id"]),
+            "chunk_index": int(row["chunk_index"]),
+            "text": row["text"],
+            "snippet": compact_snippet(row["text"]),
+            "metadata": row["metadata"] or {},
+        }
+        metadata = row["metadata"] or {}
+        if metadata.get("page_number"):
+            chunk["location"] = f"page {metadata['page_number']}"
+        chunks_by_document.setdefault(int(row["document_id"]), []).append(chunk)
+    return chunks_by_document
+
+
+def sibling_context_chunks(
+    chunks: List[Dict[str, Any]],
+    *,
+    matched_index: int,
+    context_window: int,
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    low = matched_index - context_window
+    high = matched_index + context_window
+    before = [
+        chunk for chunk in chunks if low <= int(chunk["chunk_index"]) < matched_index
+    ]
+    after = [
+        chunk for chunk in chunks if matched_index < int(chunk["chunk_index"]) <= high
+    ]
+    return before, after
+
+
 def search_documents(conn: Connection, query: str, *, limit: int = 10) -> List[Dict[str, Any]]:
     return search_documents_window(conn, query, limit=limit)
 
@@ -1389,6 +1481,8 @@ def search_documents_window(
     since: Optional[datetime] = None,
     until: Optional[datetime] = None,
     include_noise: bool = True,
+    context_window: int = 1,
+    full_document: bool = False,
 ) -> List[Dict[str, Any]]:
     pattern = f"%{normalize_text(query)}%"
     with conn.cursor() as cur:
@@ -1397,9 +1491,11 @@ def search_documents_window(
             WITH matched AS (
               SELECT DISTINCT ON (d.id)
                      d.*, s.name AS source_name,
+                     c.id AS chunk_id,
                      c.text AS matched_text,
                      c.metadata AS chunk_metadata,
                      c.chunk_index,
+                     cc.chunk_count,
                      cq.quality_label,
                      cq.quality_score,
                      cq.scorer_kind AS quality_scorer_kind,
@@ -1408,6 +1504,11 @@ def search_documents_window(
               FROM documents d
               JOIN sources s ON s.id = d.source_id
               LEFT JOIN document_chunks c ON c.document_id = d.id
+              LEFT JOIN (
+                SELECT document_id, count(*) AS chunk_count
+                FROM document_chunks
+                GROUP BY document_id
+              ) cc ON cc.document_id = d.id
               LEFT JOIN document_current_quality cq ON cq.document_id = d.id
               WHERE (
                   to_tsvector(
@@ -1453,10 +1554,16 @@ def search_documents_window(
             ),
         )
         rows = cur.fetchall()
-    return [
+    results = [
         row_to_result(row, reason="text_search", directness="direct_text", matched=query)
         for row in rows
     ]
+    return attach_chunk_context(
+        conn,
+        results,
+        context_window=context_window,
+        full_document=full_document,
+    )
 
 
 def semantic_search_documents(
@@ -1467,6 +1574,8 @@ def semantic_search_documents(
     since: Optional[datetime] = None,
     until: Optional[datetime] = None,
     include_noise: bool = True,
+    context_window: int = 1,
+    full_document: bool = False,
 ) -> List[Dict[str, Any]]:
     vector = embedding_to_pgvector(query_vector)
     with conn.cursor() as cur:
@@ -1474,8 +1583,11 @@ def semantic_search_documents(
             """
             WITH ranked_chunks AS (
               SELECT d.*, s.name AS source_name,
+                     c.id AS chunk_id,
                      c.text AS matched_text,
                      c.metadata AS chunk_metadata,
+                     c.chunk_index,
+                     cc.chunk_count,
                      cq.quality_label,
                      cq.quality_score,
                      cq.scorer_kind AS quality_scorer_kind,
@@ -1494,6 +1606,11 @@ def semantic_search_documents(
               FROM document_chunks c
               JOIN documents d ON d.id = c.document_id
               JOIN sources s ON s.id = d.source_id
+              JOIN (
+                SELECT document_id, count(*) AS chunk_count
+                FROM document_chunks
+                GROUP BY document_id
+              ) cc ON cc.document_id = d.id
               LEFT JOIN document_current_quality cq ON cq.document_id = d.id
               WHERE c.embedding IS NOT NULL
                 AND (%s::timestamptz IS NULL OR d.posted_at >= %s)
@@ -1512,10 +1629,16 @@ def semantic_search_documents(
             (vector, vector, since, since, until, until, include_noise, limit),
         )
         rows = cur.fetchall()
-    return [
+    results = [
         row_to_result(row, reason="semantic_vector", directness="semantic_chunk", matched=None)
         for row in rows
     ]
+    return attach_chunk_context(
+        conn,
+        results,
+        context_window=context_window,
+        full_document=full_document,
+    )
 
 
 def merge_hybrid_results(
@@ -1572,6 +1695,8 @@ def hybrid_search_documents(
     since: Optional[datetime] = None,
     until: Optional[datetime] = None,
     include_noise: bool = True,
+    context_window: int = 1,
+    full_document: bool = False,
 ) -> List[Dict[str, Any]]:
     text_results = search_documents_window(
         conn,
@@ -1580,6 +1705,8 @@ def hybrid_search_documents(
         since=since,
         until=until,
         include_noise=include_noise,
+        context_window=0,
+        full_document=False,
     )
     semantic_results = semantic_search_documents(
         conn,
@@ -1588,8 +1715,16 @@ def hybrid_search_documents(
         since=since,
         until=until,
         include_noise=include_noise,
+        context_window=0,
+        full_document=False,
     )
-    return merge_hybrid_results(text_results, semantic_results, limit=limit)
+    merged = merge_hybrid_results(text_results, semantic_results, limit=limit)
+    return attach_chunk_context(
+        conn,
+        merged,
+        context_window=context_window,
+        full_document=full_document,
+    )
 
 
 def source_account_documents(
@@ -1599,6 +1734,8 @@ def source_account_documents(
     limit: int = 20,
     since: Optional[datetime] = None,
     until: Optional[datetime] = None,
+    context_window: int = 0,
+    full_document: bool = False,
 ) -> List[Dict[str, Any]]:
     normalized_handle = handle.lstrip("@").lower()
     with conn.cursor() as cur:
@@ -1638,6 +1775,8 @@ def ticker_documents(
     limit: int = 20,
     since: Optional[datetime] = None,
     until: Optional[datetime] = None,
+    context_window: int = 1,
+    full_document: bool = False,
 ) -> List[Dict[str, Any]]:
     normalized_ticker = normalize_ticker(ticker)
     with conn.cursor() as cur:
@@ -1646,6 +1785,7 @@ def ticker_documents(
             WITH matched AS (
               SELECT DISTINCT ON (d.id)
                 d.id AS matched_document_id,
+                em.chunk_id,
                 em.reason,
                 em.mention_text,
                 e.canonical_name
@@ -1658,6 +1798,11 @@ def ticker_documents(
             )
             SELECT d.*, s.name AS source_name,
                    matched.reason, matched.mention_text, matched.canonical_name,
+                   c.id AS chunk_id,
+                   c.text AS matched_text,
+                   c.metadata AS chunk_metadata,
+                   c.chunk_index,
+                   cc.chunk_count,
                    cq.quality_label,
                    cq.quality_score,
                    cq.scorer_kind AS quality_scorer_kind,
@@ -1666,6 +1811,12 @@ def ticker_documents(
             FROM matched
             JOIN documents d ON d.id = matched.matched_document_id
             JOIN sources s ON s.id = d.source_id
+            LEFT JOIN document_chunks c ON c.id = matched.chunk_id
+            LEFT JOIN (
+              SELECT document_id, count(*) AS chunk_count
+              FROM document_chunks
+              GROUP BY document_id
+            ) cc ON cc.document_id = d.id
             LEFT JOIN document_current_quality cq ON cq.document_id = d.id
             WHERE (%s::timestamptz IS NULL OR d.posted_at >= %s)
               AND (%s::timestamptz IS NULL OR d.posted_at <= %s)
@@ -1675,7 +1826,7 @@ def ticker_documents(
             (normalized_ticker, since, since, until, until, limit),
         )
         rows = cur.fetchall()
-    return [
+    results = [
         row_to_result(
             row,
             reason=row["reason"] or "ticker_mention",
@@ -1684,6 +1835,12 @@ def ticker_documents(
         )
         for row in rows
     ]
+    return attach_chunk_context(
+        conn,
+        results,
+        context_window=context_window,
+        full_document=full_document,
+    )
 
 
 def create_theme(
@@ -1749,6 +1906,8 @@ def theme_documents(
     since: Optional[datetime] = None,
     until: Optional[datetime] = None,
     include_noise: bool = False,
+    context_window: int = 1,
+    full_document: bool = False,
 ) -> List[Dict[str, Any]]:
     with conn.cursor() as cur:
         cur.execute(
@@ -1774,6 +1933,8 @@ def theme_documents(
             since=since,
             until=until,
             include_noise=include_noise,
+            context_window=context_window,
+            full_document=full_document,
         ):
             if result["document_id"] in seen:
                 continue
