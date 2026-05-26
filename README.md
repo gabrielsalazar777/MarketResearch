@@ -338,6 +338,15 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 - Append-only quality scoring with manual overrides.
 - Optional OpenAI embeddings using `text-embedding-3-small`.
 
+## Single-Stock Workflow
+
+MarketResearch single-stock research and theme synthesis live in `MarketResearch/Shared/`, split into two folders:
+
+- `Shared/drafts/<TICKER>.md` — one file per single-stock deep dive. Flat folder, ticker-named. Each draft has cleared the Backroom-to-Shared promotion gate and is visible to Aster. The draft's frontmatter records the theme assignment; the body does not embed wikilinks to the theme hub (per the Folder Hub Tree convention — parent-only edges, no sibling cross-links).
+- `Shared/finals/<Theme>/<Theme>.md` — one file per theme hub, plus (optionally) any promoted picks under that theme inside the same folder. The theme hub is the entry point: it lists the relevant single-stock DDs from `drafts/` via its Sub-Pages section and carries the cross-stock framing, comparative tables, and open questions for the theme.
+
+Each promotion is its own approval gate. A single-stock DD can be promoted to `drafts/` without its theme hub being promoted (and vice versa). Both stages need an explicit Gabe-or-Gabe "promote" call per the MarketResearch Project Rules. The `Backroom/` originals stay put as working scratchpads — promotion is a copy with transformations (frontmatter rewrite, callout swap, wikilink repointing), not a delete.
+
 ## Data Model, In Plain English
 
 `documents` are the original evidence objects: one tweet, one article, one PDF, or one newsletter email.
