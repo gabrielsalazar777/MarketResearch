@@ -77,14 +77,20 @@ if sys.version_info < (3, 10):
 PY
 python -m pip install -e .
 research-memory db-health
+research-memory migrate
+DOCS_BEFORE="$(python scripts/docker_document_count.py)"
+python scripts/verify_inbox_ingest.py --preflight --current "$DOCS_BEFORE"
 
 EMBED_LIMIT="${RESEARCH_MEMORY_EMBED_LIMIT:-500}"
 QUALITY_LIMIT="${RESEARCH_MEMORY_QUALITY_LIMIT:-1000}"
 research-memory sync-shared-evidence \
   --repo-dir . \
   --base-dir . \
+  --skip-migrate \
   --quality-limit "$QUALITY_LIMIT" \
   --embed-limit "$EMBED_LIMIT"
+DOCS_AFTER="$(python scripts/docker_document_count.py)"
+python scripts/verify_inbox_ingest.py --update --current "$DOCS_AFTER"
 
 echo ""
 echo "Done. Shared processed evidence from main has been synced into the local database."

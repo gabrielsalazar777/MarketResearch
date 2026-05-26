@@ -694,7 +694,7 @@ def ensure_age_session(conn: Connection) -> None:
         try:
             cur.execute("CREATE EXTENSION IF NOT EXISTS age")
             cur.execute("LOAD 'age'")
-            cur.execute('SET search_path = ag_catalog, "$user", public')
+            cur.execute("SET search_path = ag_catalog, public")
         except Exception as exc:
             raise RuntimeError(
                 "Apache AGE is unavailable. Rebuild the DB container with "

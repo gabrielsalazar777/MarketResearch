@@ -371,7 +371,8 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
             state_path=Path(args.state) if args.state else None,
             skip_pull=args.skip_pull,
             all_files=args.all,
-            before_ingest=apply_migrations,
+            include_untracked=args.include_untracked,
+            before_ingest=None if args.skip_migrate else apply_migrations,
         )
         quality_result = score_documents_quality(
             conn,
@@ -849,6 +850,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--all",
         action="store_true",
         help="Consider all tracked processed evidence files, not only newly pulled files.",
+    )
+    shared_sync.add_argument(
+        "--include-untracked",
+        action="store_true",
+        help="Also consider local untracked files under data/processed.",
+    )
+    shared_sync.add_argument(
+        "--skip-migrate",
+        action="store_true",
+        help="Do not apply migrations inside shared sync; useful after an explicit migrate.",
     )
     shared_sync.add_argument(
         "--quality-limit",

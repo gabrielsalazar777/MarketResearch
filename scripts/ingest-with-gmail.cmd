@@ -103,6 +103,14 @@ if errorlevel 1 goto fail
 research-memory db-health
 if errorlevel 1 goto fail
 
+research-memory migrate
+if errorlevel 1 goto fail
+
+for /f %%i in ('python scripts\docker_document_count.py') do set "DOCS_BEFORE=%%i"
+if errorlevel 1 goto fail
+python scripts\verify_inbox_ingest.py --preflight --current %DOCS_BEFORE%
+if errorlevel 1 goto fail
+
 set "GMAIL_QUERY=%RESEARCH_MEMORY_GMAIL_QUERY%"
 set "GMAIL_DAYS="
 if "%GMAIL_QUERY%"=="" (
@@ -129,7 +137,14 @@ if "%GMAIL_DAYS%"=="" (
 research-memory sync-gmail-newsletters --query "%GMAIL_QUERY%" --max-results %GMAIL_LIMIT% --skip-if-missing-credentials
 if errorlevel 1 goto fail
 
-research-memory ingest-inbox
+research-memory ingest-inbox --skip-migrate
+if errorlevel 1 goto fail
+
+for /f %%i in ('python scripts\docker_document_count.py') do set "DOCS_AFTER=%%i"
+if errorlevel 1 goto fail
+set "LATEST_LOG="
+for /f "delims=" %%i in ('dir /b /o-d data\logs\ingest-inbox-*.json 2^>nul') do if not defined LATEST_LOG set "LATEST_LOG=data\logs\%%i"
+python scripts\verify_inbox_ingest.py --before %DOCS_BEFORE% --after %DOCS_AFTER% --log "%LATEST_LOG%"
 if errorlevel 1 goto fail
 
 set "QUALITY_LIMIT=%RESEARCH_MEMORY_QUALITY_LIMIT%"

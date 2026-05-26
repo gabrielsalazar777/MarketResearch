@@ -77,7 +77,13 @@ if sys.version_info < (3, 10):
 PY
 python -m pip install -e .
 research-memory db-health
-research-memory ingest-inbox
+research-memory migrate
+DOCS_BEFORE="$(python scripts/docker_document_count.py)"
+python scripts/verify_inbox_ingest.py --preflight --current "$DOCS_BEFORE"
+research-memory ingest-inbox --skip-migrate
+DOCS_AFTER="$(python scripts/docker_document_count.py)"
+LATEST_LOG="$(ls -t data/logs/ingest-inbox-*.json 2>/dev/null | head -1)"
+python scripts/verify_inbox_ingest.py --before "$DOCS_BEFORE" --after "$DOCS_AFTER" --log "$LATEST_LOG"
 
 QUALITY_LIMIT="${RESEARCH_MEMORY_QUALITY_LIMIT:-1000}"
 echo ""

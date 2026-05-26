@@ -207,3 +207,41 @@ def test_sync_shared_processed_evidence_ingests_newsletter_markdown(
 
     assert result.files_ingested == 1
     assert result.results[0].evidence_kind == "newsletter_markdown"
+
+
+def test_sync_shared_processed_evidence_can_include_local_untracked_files(
+    tmp_path: Path,
+    monkeypatch,
+):
+    relative_path = Path("data/processed/tweets/local.json")
+    absolute_path = tmp_path / relative_path
+    absolute_path.parent.mkdir(parents=True)
+    absolute_path.write_text("[]", encoding="utf-8")
+    runner = FakeGitRunner(tracked_paths=[])
+
+    def fake_ingest_tweet_file(_conn, path):
+        assert path == absolute_path
+        return IngestionResult(
+            run_id="run",
+            documents_seen=1,
+            documents_inserted=1,
+            documents_updated=0,
+            mentions_created=0,
+            entities_seen=0,
+        )
+
+    monkeypatch.setattr(shared_sync, "ingest_tweet_file", fake_ingest_tweet_file)
+
+    result = shared_sync.sync_shared_processed_evidence(
+        FakeConnection(),
+        repo_dir=tmp_path,
+        base_dir=tmp_path / "research-memory",
+        skip_pull=True,
+        all_files=True,
+        include_untracked=True,
+        runner=runner,
+    )
+
+    assert result.candidate_files == 1
+    assert result.files_ingested == 1
+    assert result.results[0].relative_path == relative_path.as_posix()

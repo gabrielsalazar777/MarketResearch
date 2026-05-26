@@ -14,7 +14,11 @@ from .config import database_url
 @contextmanager
 def connect(url: Optional[str] = None) -> Iterator[psycopg.Connection]:
     """Open a dict-row Postgres connection."""
-    conn = psycopg.connect(url or database_url(), row_factory=dict_row)
+    conn = psycopg.connect(
+        url or database_url(),
+        row_factory=dict_row,
+        options="-c search_path=public",
+    )
     try:
         yield conn
     finally:

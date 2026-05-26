@@ -90,11 +90,24 @@ if errorlevel 1 goto fail
 research-memory db-health
 if errorlevel 1 goto fail
 
+research-memory migrate
+if errorlevel 1 goto fail
+
+for /f %%i in ('python scripts\docker_document_count.py') do set "DOCS_BEFORE=%%i"
+if errorlevel 1 goto fail
+python scripts\verify_inbox_ingest.py --preflight --current %DOCS_BEFORE%
+if errorlevel 1 goto fail
+
 set "QUALITY_LIMIT=%RESEARCH_MEMORY_QUALITY_LIMIT%"
 if "%QUALITY_LIMIT%"=="" set "QUALITY_LIMIT=1000"
 set "EMBED_LIMIT=%RESEARCH_MEMORY_EMBED_LIMIT%"
 if "%EMBED_LIMIT%"=="" set "EMBED_LIMIT=500"
-research-memory sync-shared-evidence --repo-dir . --base-dir . --quality-limit %QUALITY_LIMIT% --embed-limit %EMBED_LIMIT%
+research-memory sync-shared-evidence --repo-dir . --base-dir . --skip-migrate --quality-limit %QUALITY_LIMIT% --embed-limit %EMBED_LIMIT%
+if errorlevel 1 goto fail
+
+for /f %%i in ('python scripts\docker_document_count.py') do set "DOCS_AFTER=%%i"
+if errorlevel 1 goto fail
+python scripts\verify_inbox_ingest.py --update --current %DOCS_AFTER%
 if errorlevel 1 goto fail
 
 echo.

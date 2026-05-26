@@ -119,6 +119,28 @@ def git_tracked_processed_files(repo_dir: Path, runner: GitRunner = run_git) -> 
     return [Path(line.strip()) for line in output.splitlines() if line.strip()]
 
 
+def local_processed_files(repo_dir: Path) -> list[Path]:
+    processed_dir = repo_dir / PROCESSED_PREFIX
+    if not processed_dir.exists():
+        return []
+    paths: list[Path] = []
+    for folder, suffixes in {
+        "tweets": {".json"},
+        "articles": {".md", ".markdown"},
+        "pdfs": {".pdf"},
+        "newsletters": {".eml", ".md", ".markdown"},
+    }.items():
+        folder_path = processed_dir / folder
+        if not folder_path.exists():
+            continue
+        paths.extend(
+            path.relative_to(repo_dir)
+            for path in sorted(folder_path.iterdir())
+            if path.is_file() and path.suffix.lower() in suffixes
+        )
+    return paths
+
+
 def load_sync_state(path: Path) -> dict:
     if not path.exists():
         return {"files": {}}
@@ -285,6 +307,7 @@ def sync_shared_processed_evidence(
     state_path: Optional[Path] = None,
     skip_pull: bool = False,
     all_files: bool = False,
+    include_untracked: bool = False,
     runner: GitRunner = run_git,
     before_ingest: Optional[BeforeIngestHook] = None,
 ) -> SharedEvidenceIngestionResult:
@@ -305,6 +328,8 @@ def sync_shared_processed_evidence(
         candidates = git_tracked_processed_files(repo_dir, runner)
     else:
         candidates = git_changed_processed_files(repo_dir, before_ref, after_ref, runner)
+    if include_untracked:
+        candidates = [*candidates, *local_processed_files(repo_dir)]
 
     results: list[SharedEvidenceFileResult] = []
     for relative_path in unique_ordered_paths(candidates):
