@@ -15,6 +15,7 @@ from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
@@ -81,11 +82,33 @@ def http_json_request(
     try:
         with urlopen(request, timeout=30) as response:  # noqa: S310 - Google HTTPS only.
             payload = response.read()
+    except HTTPError as exc:  # pragma: no cover - network failures are environment-specific.
+        detail = http_error_detail(exc)
+        raise HttpJsonError(f"{method} {url} failed: HTTP {exc.code}: {detail}") from exc
     except Exception as exc:  # pragma: no cover - network failures are environment-specific.
         raise HttpJsonError(f"{method} {url} failed: {exc}") from exc
     if not payload:
         return {}
     return json.loads(payload.decode("utf-8"))
+
+
+def http_error_detail(exc: HTTPError) -> str:
+    raw = exc.read()
+    if not raw:
+        return exc.reason
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return text[:500]
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        description = payload.get("error_description")
+        if description:
+            return f"{error}: {description}" if error else str(description)
+        if error:
+            return str(error)
+    return text[:500]
 
 
 def credentials_candidates(base_dir: Path) -> list[Path]:
@@ -283,12 +306,28 @@ def get_access_token(
     token = load_token(token_path)
     if token_is_valid(token):
         return str(token["access_token"])
-    refreshed = refresh_access_token(credentials, token, requester)
+    refresh_failed = False
+    try:
+        refreshed = refresh_access_token(credentials, token, requester)
+    except GmailSyncError as exc:
+        refresh_failed = True
+        if not open_browser:
+            raise GmailSyncError(
+                "Stored Gmail OAuth token could not be refreshed. "
+                "Run without --no-browser to reauthorize Gmail."
+            ) from exc
+        print("Stored Gmail OAuth token could not be refreshed; starting browser reauthorization.")
+        refreshed = {}
     if refreshed and token_is_valid(refreshed):
         save_json_private(token_path, refreshed)
         return str(refreshed["access_token"])
+    if not open_browser:
+        raise GmailSyncError(
+            "No valid Gmail OAuth token is available. Run without --no-browser "
+            "to authorize Gmail."
+        )
     authorized = run_loopback_oauth(credentials, requester, open_browser=open_browser)
-    if not authorized.get("refresh_token") and token.get("refresh_token"):
+    if not refresh_failed and not authorized.get("refresh_token") and token.get("refresh_token"):
         authorized["refresh_token"] = token["refresh_token"]
     save_json_private(token_path, authorized)
     return str(authorized["access_token"])

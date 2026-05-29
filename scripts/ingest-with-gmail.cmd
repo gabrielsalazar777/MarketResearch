@@ -135,7 +135,11 @@ if "%GMAIL_DAYS%"=="" (
   echo Syncing Gmail newsletters for the last %GMAIL_DAYS% day(s) when OAuth credentials are available...
 )
 research-memory sync-gmail-newsletters --query "%GMAIL_QUERY%" --max-results %GMAIL_LIMIT% --skip-if-missing-credentials
-if errorlevel 1 goto fail
+if errorlevel 1 (
+  echo.
+  echo Gmail sync failed; continuing with local inbox ingestion.
+  echo Run this command again after Gmail authorization is refreshed.
+)
 
 research-memory ingest-inbox --skip-migrate
 if errorlevel 1 goto fail

@@ -5,9 +5,12 @@ from email.message import EmailMessage
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import pytest
+import research_memory.gmail as gmail_module
 from research_memory.gmail import (
     GmailApiClient,
     decode_base64url,
+    get_access_token,
     load_oauth_client_credentials,
     resolve_credentials_path,
     sync_gmail_newsletters,
@@ -176,3 +179,75 @@ def test_sync_gmail_newsletters_skips_seen_messages(tmp_path: Path):
     assert result.files_downloaded == 0
     assert result.messages_skipped == 1
     assert list((tmp_path / "inbox" / "newsletters").glob("*.eml")) == []
+
+
+def test_expired_refresh_token_falls_back_to_browser_reauthorization(
+    tmp_path: Path,
+    monkeypatch,
+):
+    credentials_path = tmp_path / "secrets" / "gmail-oauth-client.json"
+    token_path = tmp_path / "secrets" / "gmail-token.json"
+    credentials_path.parent.mkdir(parents=True)
+    write_credentials(credentials_path)
+    token_path.write_text(
+        json.dumps(
+            {
+                "access_token": "expired-access-token",
+                "refresh_token": "stale-refresh-token",
+                "expires_at": time.time() - 3600,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def failing_refresh_request(_method, _url, _headers=None, _body=None):
+        raise gmail_module.HttpJsonError("POST token failed: invalid_grant")
+
+    def fake_authorize(_credentials, _requester, open_browser=True):
+        assert open_browser
+        return {
+            "access_token": "new-access-token",
+            "refresh_token": "new-refresh-token",
+            "expires_in": 3600,
+        }
+
+    monkeypatch.setattr(gmail_module, "run_loopback_oauth", fake_authorize)
+
+    access_token = get_access_token(
+        credentials_path,
+        token_path,
+        requester=failing_refresh_request,
+        open_browser=True,
+    )
+
+    saved = json.loads(token_path.read_text(encoding="utf-8"))
+    assert access_token == "new-access-token"
+    assert saved["refresh_token"] == "new-refresh-token"
+
+
+def test_refresh_failure_without_browser_gives_actionable_error(tmp_path: Path):
+    credentials_path = tmp_path / "secrets" / "gmail-oauth-client.json"
+    token_path = tmp_path / "secrets" / "gmail-token.json"
+    credentials_path.parent.mkdir(parents=True)
+    write_credentials(credentials_path)
+    token_path.write_text(
+        json.dumps(
+            {
+                "access_token": "expired-access-token",
+                "refresh_token": "stale-refresh-token",
+                "expires_at": time.time() - 3600,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def failing_refresh_request(_method, _url, _headers=None, _body=None):
+        raise gmail_module.HttpJsonError("POST token failed: invalid_grant")
+
+    with pytest.raises(gmail_module.GmailSyncError, match="Run without --no-browser"):
+        get_access_token(
+            credentials_path,
+            token_path,
+            requester=failing_refresh_request,
+            open_browser=False,
+        )

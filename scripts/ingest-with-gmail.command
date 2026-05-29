@@ -106,10 +106,14 @@ if [ -n "$GMAIL_DAYS" ]; then
 else
   echo "Syncing Gmail newsletters with RESEARCH_MEMORY_GMAIL_QUERY when OAuth credentials are available..."
 fi
-research-memory sync-gmail-newsletters \
+if ! research-memory sync-gmail-newsletters \
   --query "$GMAIL_QUERY" \
   --max-results "$GMAIL_LIMIT" \
-  --skip-if-missing-credentials
+  --skip-if-missing-credentials; then
+  echo ""
+  echo "Gmail sync failed; continuing with local inbox ingestion."
+  echo "Run this command again after Gmail authorization is refreshed."
+fi
 
 research-memory ingest-inbox --skip-migrate
 DOCS_AFTER="$(python scripts/docker_document_count.py)"
