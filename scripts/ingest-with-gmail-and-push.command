@@ -115,33 +115,64 @@ if ! research-memory sync-gmail-newsletters \
   echo "Run this command again after Gmail authorization is refreshed."
 fi
 
-research-memory ingest-inbox --skip-migrate
+research-memory ingest-inbox --skip-migrate --hide-article-candidates
 DOCS_AFTER="$(python scripts/docker_document_count.py)"
 LATEST_LOG="$(ls -t data/logs/ingest-inbox-*.json 2>/dev/null | head -1)"
 python scripts/verify_inbox_ingest.py --before "$DOCS_BEFORE" --after "$DOCS_AFTER" --log "$LATEST_LOG"
+
+LANGUAGE_LIMIT="${RESEARCH_MEMORY_LANGUAGE_LIMIT:-10000}"
+echo ""
+echo "Detecting languages with limit ${LANGUAGE_LIMIT}..."
+research-memory detect-languages --limit "$LANGUAGE_LIMIT"
 
 QUALITY_LIMIT="${RESEARCH_MEMORY_QUALITY_LIMIT:-1000}"
 echo ""
 echo "Scoring document quality with limit ${QUALITY_LIMIT}..."
 research-memory score-quality --limit "$QUALITY_LIMIT"
 
-echo ""
-echo "Syncing graph projection..."
-research-memory graph-sync
-
-EMBED_LIMIT="${RESEARCH_MEMORY_EMBED_LIMIT:-500}"
+HAS_OPENAI=0
 if python - <<'PY'
 from research_memory.config import env_value
 
 raise SystemExit(0 if env_value("OPENAI_API_KEY", "OPENAI_KEY") else 1)
 PY
 then
+  HAS_OPENAI=1
+fi
+
+TRANSLATION_LIMIT="${RESEARCH_MEMORY_TRANSLATION_LIMIT:-500}"
+if [ "$HAS_OPENAI" = "1" ]; then
+  echo ""
+  echo "Translating missing non-English tweet chunks with limit ${TRANSLATION_LIMIT}..."
+  if ! research-memory translate-missing --limit "$TRANSLATION_LIMIT"; then
+    echo "Translation failed; continuing after preserving completed ingestion."
+  fi
+else
+  echo ""
+  echo "Skipping translations: no OPENAI_KEY or OPENAI_API_KEY found."
+fi
+
+echo ""
+echo "Syncing graph projection..."
+research-memory graph-sync
+
+EMBED_LIMIT="${RESEARCH_MEMORY_EMBED_LIMIT:-500}"
+if [ "$HAS_OPENAI" = "1" ]; then
   echo ""
   echo "Embedding missing chunks with limit ${EMBED_LIMIT}..."
   research-memory embed-chunks --limit "$EMBED_LIMIT"
 else
   echo ""
   echo "Skipping embeddings: no OPENAI_KEY or OPENAI_API_KEY found."
+fi
+
+TRANSLATION_EMBED_LIMIT="${RESEARCH_MEMORY_TRANSLATION_EMBED_LIMIT:-500}"
+if [ "$HAS_OPENAI" = "1" ]; then
+  echo ""
+  echo "Embedding translated chunks with limit ${TRANSLATION_EMBED_LIMIT}..."
+  if ! research-memory embed-translations --limit "$TRANSLATION_EMBED_LIMIT"; then
+    echo "Translation embedding failed; continuing after preserving completed ingestion."
+  fi
 fi
 
 echo ""
@@ -154,3 +185,5 @@ python scripts/commit_processed_from_log.py \
 
 echo ""
 echo "Done. Gmail sync ran first, then inbox ingestion, then processed evidence was pushed."
+echo ""
+research-memory article-candidates-from-log "$LATEST_LOG"

@@ -12,6 +12,7 @@ from typing import Callable, Iterable, Optional
 
 from psycopg import Connection
 
+from .parsers import is_x_article_markdown_file
 from .store import (
     IngestionResult,
     ingest_markdown_file,
@@ -19,6 +20,7 @@ from .store import (
     ingest_newsletter_markdown_file,
     ingest_pdf_file,
     ingest_tweet_file,
+    ingest_x_article_markdown_file,
 )
 
 DEFAULT_SHARED_SYNC_STATE_PATH = Path("data/shared-sync-state.json")
@@ -39,6 +41,7 @@ class SharedEvidenceFileResult:
     documents_updated: int = 0
     mentions_created: int = 0
     entities_seen: int = 0
+    article_link_candidates: list[dict] = field(default_factory=list)
     reason: str = ""
     error: str = ""
 
@@ -163,7 +166,7 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def processed_file_kind(relative_path: Path) -> Optional[str]:
+def processed_file_kind(relative_path: Path, absolute_path: Optional[Path] = None) -> Optional[str]:
     parts = relative_path.parts
     if len(parts) < 5 or Path(*parts[:3]) != PROCESSED_PREFIX:
         return None
@@ -172,6 +175,8 @@ def processed_file_kind(relative_path: Path) -> Optional[str]:
     if folder == "tweets" and suffix == ".json":
         return "tweet"
     if folder == "articles" and suffix in {".md", ".markdown"}:
+        if absolute_path and is_x_article_markdown_file(absolute_path):
+            return "x_article"
         return "article_markdown"
     if folder == "pdfs" and suffix == ".pdf":
         return "pdf"
@@ -207,14 +212,14 @@ def should_ingest_file(
     relative_path: Path,
     state: dict,
 ) -> tuple[bool, SharedEvidenceFileResult]:
-    kind = processed_file_kind(relative_path)
+    absolute_path = repo_dir / relative_path
+    kind = processed_file_kind(relative_path, absolute_path)
     if not kind:
         return False, SharedEvidenceFileResult(
             relative_path=relative_path.as_posix(),
             status="skipped",
             reason="unsupported_processed_file",
         )
-    absolute_path = repo_dir / relative_path
     if not absolute_path.exists():
         return False, SharedEvidenceFileResult(
             relative_path=relative_path.as_posix(),
@@ -258,6 +263,8 @@ def ingest_processed_file(
         ingestion = ingest_tweet_file(conn, path)
     elif pending.evidence_kind == "article_markdown":
         ingestion = ingest_markdown_file(conn, path)
+    elif pending.evidence_kind == "x_article":
+        ingestion = ingest_x_article_markdown_file(conn, path)
     elif pending.evidence_kind == "pdf":
         ingestion = ingest_pdf_file(conn, path)
     elif pending.evidence_kind == "newsletter_email":
@@ -283,6 +290,7 @@ def result_from_ingestion(
         documents_updated=ingestion.documents_updated,
         mentions_created=ingestion.mentions_created,
         entities_seen=ingestion.entities_seen,
+        article_link_candidates=ingestion.article_link_candidates,
     )
 
 

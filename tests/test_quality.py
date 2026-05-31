@@ -127,3 +127,19 @@ def test_long_sourced_numeric_item_scores_normal():
     )
 
     assert decision.quality_label == "normal"
+
+
+def test_meaningful_korean_tweet_does_not_score_as_noise():
+    decision = score_document_quality(
+        {
+            "document_type": "tweet",
+            "normalized_text": (
+                "반도체수요가예상보다강하고고객사재고조정이마무리되면서"
+                "하반기메모리가격상승가능성이커지고있습니다"
+            ),
+        },
+        mention_count=0,
+    )
+
+    assert decision.quality_label != "noise"
+    assert any(reason["rule"] == "meaningful_non_english_length" for reason in decision.reasons)

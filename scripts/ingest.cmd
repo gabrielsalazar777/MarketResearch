@@ -111,7 +111,7 @@ if errorlevel 1 goto fail
 python scripts\verify_inbox_ingest.py --preflight --current %DOCS_BEFORE%
 if errorlevel 1 goto fail
 
-research-memory ingest-inbox --skip-migrate
+research-memory ingest-inbox --skip-migrate --hide-article-candidates
 if errorlevel 1 goto fail
 
 for /f %%i in ('python scripts\docker_document_count.py') do set "DOCS_AFTER=%%i"
@@ -121,12 +121,35 @@ for /f "delims=" %%i in ('dir /b /o-d data\logs\ingest-inbox-*.json 2^>nul') do 
 python scripts\verify_inbox_ingest.py --before %DOCS_BEFORE% --after %DOCS_AFTER% --log "%LATEST_LOG%"
 if errorlevel 1 goto fail
 
+set "LANGUAGE_LIMIT=%RESEARCH_MEMORY_LANGUAGE_LIMIT%"
+if "%LANGUAGE_LIMIT%"=="" set "LANGUAGE_LIMIT=10000"
+echo.
+echo Detecting languages with limit %LANGUAGE_LIMIT%...
+research-memory detect-languages --limit %LANGUAGE_LIMIT%
+if errorlevel 1 goto fail
+
 set "QUALITY_LIMIT=%RESEARCH_MEMORY_QUALITY_LIMIT%"
 if "%QUALITY_LIMIT%"=="" set "QUALITY_LIMIT=1000"
 echo.
 echo Scoring document quality with limit %QUALITY_LIMIT%...
 research-memory score-quality --limit %QUALITY_LIMIT%
 if errorlevel 1 goto fail
+
+set "HAS_OPENAI=0"
+python -c "from research_memory.config import env_value; raise SystemExit(0 if env_value('OPENAI_API_KEY','OPENAI_KEY') else 1)" >nul 2>nul
+if not errorlevel 1 set "HAS_OPENAI=1"
+
+set "TRANSLATION_LIMIT=%RESEARCH_MEMORY_TRANSLATION_LIMIT%"
+if "%TRANSLATION_LIMIT%"=="" set "TRANSLATION_LIMIT=500"
+if "%HAS_OPENAI%"=="1" (
+  echo.
+  echo Translating missing non-English tweet chunks with limit %TRANSLATION_LIMIT%...
+  research-memory translate-missing --limit %TRANSLATION_LIMIT%
+  if errorlevel 1 echo Translation failed; continuing after preserving completed ingestion.
+) else (
+  echo.
+  echo Skipping translations: no OPENAI_KEY or OPENAI_API_KEY found.
+)
 
 echo.
 echo Syncing graph projection...
@@ -135,19 +158,29 @@ if errorlevel 1 goto fail
 
 set "EMBED_LIMIT=%RESEARCH_MEMORY_EMBED_LIMIT%"
 if "%EMBED_LIMIT%"=="" set "EMBED_LIMIT=500"
-python -c "from research_memory.config import env_value; raise SystemExit(0 if env_value('OPENAI_API_KEY','OPENAI_KEY') else 1)" >nul 2>nul
-if errorlevel 1 (
-  echo.
-  echo Skipping embeddings: no OPENAI_KEY or OPENAI_API_KEY found.
-) else (
+if "%HAS_OPENAI%"=="1" (
   echo.
   echo Embedding missing chunks with limit %EMBED_LIMIT%...
   research-memory embed-chunks --limit %EMBED_LIMIT%
   if errorlevel 1 goto fail
+) else (
+  echo.
+  echo Skipping embeddings: no OPENAI_KEY or OPENAI_API_KEY found.
+)
+
+set "TRANSLATION_EMBED_LIMIT=%RESEARCH_MEMORY_TRANSLATION_EMBED_LIMIT%"
+if "%TRANSLATION_EMBED_LIMIT%"=="" set "TRANSLATION_EMBED_LIMIT=500"
+if "%HAS_OPENAI%"=="1" (
+  echo.
+  echo Embedding translated chunks with limit %TRANSLATION_EMBED_LIMIT%...
+  research-memory embed-translations --limit %TRANSLATION_EMBED_LIMIT%
+  if errorlevel 1 echo Translation embedding failed; continuing after preserving completed ingestion.
 )
 
 echo.
-echo Done. Drop future tweet JSON files into inbox\tweets, Markdown articles into inbox\articles, PDFs into inbox\pdfs, or newsletter .eml files into inbox\newsletters and run this again.
+echo Done. Drop future tweet JSON files into inbox\tweets, Markdown articles or X Article export JSON files into inbox\articles, PDFs into inbox\pdfs, or newsletter .eml files into inbox\newsletters and run this again.
+echo.
+research-memory article-candidates-from-log "%LATEST_LOG%"
 pause
 exit /b 0
 

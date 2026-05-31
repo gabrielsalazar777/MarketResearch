@@ -7,11 +7,12 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Mapping
 
 from .entities import extract_cashtags
+from .language import detect_language, is_translatable_bucket
 
 
 QUALITY_LABELS = ("noise", "low_signal", "normal", "high_signal", "must_review")
 AUTO_QUALITY_LABELS = ("noise", "low_signal", "normal")
-DEFAULT_SCORER_VERSION = "deterministic_quality_v2"
+DEFAULT_SCORER_VERSION = "deterministic_quality_v3"
 
 QUALITY_SCORE_BY_LABEL = {
     "noise": -8.0,
@@ -86,7 +87,7 @@ def make_reason(
 
 def has_source_metadata(document: Mapping[str, Any]) -> bool:
     document_type = document.get("document_type")
-    if document_type in {"article_markdown", "pdf", "newsletter_email"}:
+    if document_type in {"article_markdown", "x_article", "pdf", "newsletter_email"}:
         return bool(document.get("title") or document.get("posted_at") or document.get("url"))
     return False
 
@@ -129,6 +130,9 @@ def score_document_quality(document: Mapping[str, Any], *, mention_count: int = 
     text = str(document.get("normalized_text") or document.get("raw_text") or "")
     signal_text = signal_text_without_urls(text)
     word_count = len(signal_text.split())
+    language = detect_language(signal_text)
+    is_translatable = is_translatable_bucket(language.bucket)
+    signal_chars = int(language.counts.get("signal") or len(signal_text.strip()))
     has_url = has_evidence_url(document, text)
     has_number = bool(NUMBER_RE.search(remove_urls(text)))
     has_cashtag = bool(extract_cashtags(text))
@@ -165,6 +169,18 @@ def score_document_quality(document: Mapping[str, Any], *, mention_count: int = 
                 detail=f"Document has {word_count} words.",
             )
         )
+    elif is_translatable and signal_chars >= 32:
+        reasons.append(
+            make_reason(
+                rule="meaningful_non_english_length",
+                polarity="positive",
+                weight=1.0,
+                detail=(
+                    f"Document has {signal_chars} signal characters in "
+                    f"{language.bucket} text."
+                ),
+            )
+        )
     if has_number:
         reasons.append(
             make_reason(
@@ -184,13 +200,17 @@ def score_document_quality(document: Mapping[str, Any], *, mention_count: int = 
             )
         )
 
-    if word_count <= 12:
+    if (is_translatable and signal_chars <= 12) or (not is_translatable and word_count <= 12):
         reasons.append(
             make_reason(
                 rule="very_short",
                 polarity="negative",
                 weight=-1.0,
-                detail=f"Document has only {word_count} words.",
+                detail=(
+                    f"Document has only {signal_chars} signal characters."
+                    if is_translatable
+                    else f"Document has only {word_count} words."
+                ),
             )
         )
     if not has_entity:

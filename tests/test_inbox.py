@@ -1,5 +1,6 @@
 from pathlib import Path
 from email.message import EmailMessage
+import json
 
 import research_memory.inbox as inbox_module
 from research_memory.inbox import ensure_inbox_dirs, unique_destination
@@ -87,3 +88,86 @@ def test_ingest_inbox_writes_processed_newsletter_markdown(tmp_path: Path, monke
     assert "gabe@example.com" not in processed_text
     assert "hash=abc" not in processed_text
     assert "Delivered-To" not in processed_text
+
+
+def test_ingest_inbox_converts_x_article_json_to_processed_markdown(
+    tmp_path: Path,
+    monkeypatch,
+):
+    ensure_inbox_dirs(tmp_path)
+    source = tmp_path / "inbox" / "articles" / "x-article.json"
+    source.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "tweet-1",
+                    "created_at": "2026-05-19 06:59:03 -04:00",
+                    "full_text": "https://t.co/article",
+                    "screen_name": "researcher",
+                    "name": "Researcher",
+                    "user_id": "user-1",
+                    "url": "https://twitter.com/researcher/status/tweet-1",
+                    "metadata": {
+                        "article": {
+                            "article_results": {
+                                "result": {
+                                    "rest_id": "article-1",
+                                    "title": "Optics Article",
+                                    "metadata": {"first_published_at_secs": 1779188343},
+                                    "content_state": {
+                                        "blocks": [
+                                            {"text": " ", "data": {}},
+                                            {
+                                                "text": "Useful $COHR details.",
+                                                "data": {"cashtags": [{"text": "COHR"}]},
+                                            },
+                                        ]
+                                    },
+                                }
+                            }
+                        },
+                        "legacy": {
+                            "entities": {
+                                "urls": [
+                                    {
+                                        "expanded_url": "https://x.com/i/article/article-1",
+                                        "url": "https://t.co/article",
+                                    }
+                                ]
+                            }
+                        },
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_ingest_x_article_markdown_file(_conn, path):
+        text = path.read_text(encoding="utf-8")
+        assert path.suffix == ".md"
+        assert 'research_memory_type: "x_article_export"' in text
+        assert "## Article Body" in text
+        assert "Useful $COHR details." in text
+        return IngestionResult(
+            run_id="run",
+            documents_seen=1,
+            documents_inserted=1,
+            documents_updated=0,
+            mentions_created=1,
+            entities_seen=1,
+        )
+
+    monkeypatch.setattr(
+        inbox_module,
+        "ingest_x_article_markdown_file",
+        fake_ingest_x_article_markdown_file,
+    )
+
+    result = inbox_module.ingest_inbox(object(), tmp_path)
+    processed_path = Path(result.results[0].destination_path)
+
+    assert result.files_succeeded == 1
+    assert result.results[0].status == "processed:x_article"
+    assert processed_path.suffix == ".md"
+    assert not source.exists()

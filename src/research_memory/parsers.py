@@ -12,12 +12,19 @@ from email import policy
 from email.parser import BytesParser
 from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 from pypdf import PdfReader
 
-from .cleaning import ZERO_WIDTH_RE, iter_records, normalize_text, strip_unsafe_text_chars
+from .cleaning import (
+    ZERO_WIDTH_RE,
+    compact_snippet,
+    iter_records,
+    load_json,
+    normalize_text,
+    strip_unsafe_text_chars,
+)
 from .email_sanitizer import REDACTED_EMAIL, sanitize_text, strip_url_tracking
 
 MONTH_NUMBERS = {
@@ -53,6 +60,14 @@ EMAIL_LINK_RE = re.compile(r"<(?:https?://|mailto:)[^>]+>", re.IGNORECASE)
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 NEWSLETTER_MARKDOWN_BODY_HEADING = "## Cleaned Body"
 NEWSLETTER_MARKDOWN_SCHEMA = "newsletter_markdown_v1"
+X_ARTICLE_MARKDOWN_BODY_HEADING = "## Article Body"
+X_ARTICLE_MARKDOWN_SCHEMA = "x_article_markdown_v1"
+X_ARTICLE_RESEARCH_MEMORY_TYPE = "x_article_export"
+ARTICLE_WORD_RE = re.compile(r"\barticles?\b", re.IGNORECASE)
+X_ARTICLE_URL_RE = re.compile(
+    r"(?<![\w./-])(?:https?://)?(?:www\.)?(?:x\.com|twitter\.com)/i/article/[A-Za-z0-9_-]+",
+    re.IGNORECASE,
+)
 SIGN_UP_INLINE_RE = re.compile(
     r"\b(sign up now|if you(?:'|’)re not already on the list)\b.*$",
     re.IGNORECASE,
@@ -145,6 +160,63 @@ class ParsedMarkdownArticle:
 
 
 @dataclass(frozen=True)
+class TweetArticleLinkCandidate:
+    """Tweet that probably points to a formal X Article."""
+
+    tweet_id: str
+    tweet_url: Optional[str]
+    article_url: Optional[str]
+    author_handle: Optional[str]
+    posted_at: Optional[str]
+    snippet: str
+    reasons: List[str]
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "tweet_id": self.tweet_id,
+            "tweet_url": self.tweet_url,
+            "article_url": self.article_url,
+            "author_handle": self.author_handle,
+            "posted_at": self.posted_at,
+            "snippet": self.snippet,
+            "reasons": self.reasons,
+        }
+
+
+@dataclass(frozen=True)
+class ParsedXArticleBlock:
+    """One non-empty text block from an exported X Article."""
+
+    source_index: int
+    text: str
+    cashtags: List[str]
+    urls: List[str]
+
+
+@dataclass(frozen=True)
+class ParsedXArticle:
+    """Normalized representation of an exported X Article."""
+
+    source_document_id: str
+    title: str
+    source_name: str
+    author_name: Optional[str]
+    author_handle: Optional[str]
+    author_id: Optional[str]
+    url: Optional[str]
+    parent_tweet_id: Optional[str]
+    parent_tweet_url: Optional[str]
+    published_at: Optional[datetime]
+    raw_text: str
+    body_text: str
+    normalized_text: str
+    blocks: List[ParsedXArticleBlock]
+    raw_payload: Dict[str, Any]
+    metadata: Dict[str, Any]
+    content_hash: str
+
+
+@dataclass(frozen=True)
 class ParsedPdfPage:
     """Extracted text for one PDF page."""
 
@@ -219,6 +291,56 @@ def stable_file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def normalize_x_article_url(raw_url: str) -> str:
+    text = raw_url.strip().rstrip(".,);]}>")
+    if not text.lower().startswith(("http://", "https://")):
+        text = f"https://{text}"
+    if text.lower().startswith("http://"):
+        text = "https://" + text[len("http://") :]
+    return text
+
+
+def unique_preserving_order(values: Iterable[str]) -> List[str]:
+    seen = set()
+    unique: List[str] = []
+    for value in values:
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        unique.append(value)
+    return unique
+
+
+def find_x_article_urls(value: Any) -> List[str]:
+    urls: List[str] = []
+    if isinstance(value, str):
+        for match in X_ARTICLE_URL_RE.finditer(value):
+            if value[match.end() : match.end() + 1] == "…":
+                continue
+            urls.append(normalize_x_article_url(match.group(0)))
+    elif isinstance(value, dict):
+        for child in value.values():
+            urls.extend(find_x_article_urls(child))
+    elif isinstance(value, list):
+        for child in value:
+            urls.extend(find_x_article_urls(child))
+    return unique_preserving_order(urls)
+
+
+def find_generic_urls(value: Any) -> List[str]:
+    urls: List[str] = []
+    if isinstance(value, str):
+        for match in re.finditer(r"https?://[^\s<>)\"']+", value):
+            urls.append(match.group(0).rstrip(".,);]}>"))
+    elif isinstance(value, dict):
+        for child in value.values():
+            urls.extend(find_generic_urls(child))
+    elif isinstance(value, list):
+        for child in value:
+            urls.extend(find_generic_urls(child))
+    return unique_preserving_order(urls)
+
+
 def stable_newsletter_hash(
     *,
     source_document_id: str,
@@ -254,6 +376,19 @@ def parse_tweet_timestamp(value: Any) -> Optional[datetime]:
     try:
         return datetime.fromisoformat(normalized)
     except ValueError:
+        return None
+
+
+def parse_unix_timestamp(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    try:
+        numeric = int(value)
+    except (TypeError, ValueError):
+        return None
+    try:
+        return datetime.fromtimestamp(numeric, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
         return None
 
 
@@ -680,6 +815,332 @@ def title_from_filename(path: Path) -> str:
     return " ".join(part.capitalize() for part in title.split()) or path.stem
 
 
+def is_x_article_markdown_file(path: Path) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    frontmatter, _ = parse_simple_frontmatter(text)
+    return frontmatter.get("research_memory_type") == X_ARTICLE_RESEARCH_MEMORY_TYPE
+
+
+def clean_x_article_block_text(value: Any) -> str:
+    text = strip_unsafe_text_chars(str(value or ""))
+    text = ZERO_WIDTH_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip() for line in text.splitlines()]
+    cleaned = "\n".join(lines).strip()
+    return re.sub(r"\n{3,}", "\n\n", cleaned)
+
+
+def cashtags_from_value(value: Any) -> List[str]:
+    tags: List[str] = []
+    if isinstance(value, dict):
+        cashtags = value.get("cashtags")
+        if isinstance(cashtags, list):
+            for item in cashtags:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    tags.append(item["text"].upper().lstrip("$"))
+        for key, child in value.items():
+            if key == "cashtags":
+                continue
+            tags.extend(cashtags_from_value(child))
+    elif isinstance(value, list):
+        for child in value:
+            tags.extend(cashtags_from_value(child))
+    return unique_preserving_order(tags)
+
+
+def image_urls_from_value(value: Any) -> List[str]:
+    urls: List[str] = []
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key in {"original_img_url", "media_url_https", "media_url"} and isinstance(child, str):
+                urls.append(child)
+            else:
+                urls.extend(image_urls_from_value(child))
+    elif isinstance(value, list):
+        for child in value:
+            urls.extend(image_urls_from_value(child))
+    return unique_preserving_order(urls)
+
+
+def extract_x_article_result(record: Dict[str, Any]) -> Dict[str, Any]:
+    article = ((record.get("metadata") or {}).get("article") or {})
+    result = ((article.get("article_results") or {}).get("result") or {})
+    if not isinstance(result, dict) or not result:
+        raise ValueError("X Article export is missing metadata.article.article_results.result")
+    return result
+
+
+def parse_x_article_blocks(result: Dict[str, Any]) -> List[ParsedXArticleBlock]:
+    blocks: List[ParsedXArticleBlock] = []
+    raw_blocks = ((result.get("content_state") or {}).get("blocks") or [])
+    for index, block in enumerate(raw_blocks):
+        if not isinstance(block, dict):
+            continue
+        text = clean_x_article_block_text(block.get("text"))
+        if not normalize_text(text):
+            continue
+        data = block.get("data") or {}
+        blocks.append(
+            ParsedXArticleBlock(
+                source_index=index,
+                text=text,
+                cashtags=cashtags_from_value(data),
+                urls=find_generic_urls(data),
+            )
+        )
+    return blocks
+
+
+def x_article_timestamp(record: Dict[str, Any], result: Dict[str, Any]) -> TimestampDerivation:
+    published = parse_unix_timestamp((result.get("metadata") or {}).get("first_published_at_secs"))
+    if published:
+        return TimestampDerivation(
+            value=published,
+            source="x_article:first_published_at_secs",
+            raw_value=str((result.get("metadata") or {}).get("first_published_at_secs")),
+        )
+    parsed_tweet_time = parse_tweet_timestamp(record.get("created_at"))
+    if parsed_tweet_time:
+        return TimestampDerivation(
+            value=parsed_tweet_time,
+            source="parent_tweet:created_at",
+            raw_value=record.get("created_at"),
+        )
+    return TimestampDerivation(value=None, source="unknown")
+
+
+def first_x_article_record(payload: Any) -> Dict[str, Any]:
+    for record in iter_records(payload):
+        try:
+            extract_x_article_result(record)
+        except ValueError:
+            continue
+        return record
+    raise ValueError("No X Article export record found in JSON payload.")
+
+
+def parse_x_article_export_payload(payload: Any, *, filename: str = "") -> ParsedXArticle:
+    record = first_x_article_record(payload)
+    result = extract_x_article_result(record)
+    blocks = parse_x_article_blocks(result)
+    body_text = "\n\n".join(block.text for block in blocks).strip()
+    if not body_text:
+        raise ValueError("X Article export has no non-empty article body blocks.")
+
+    rest_id = str(result.get("rest_id") or "").strip()
+    article_urls = find_x_article_urls(record)
+    article_url = article_urls[0] if article_urls else (f"https://x.com/i/article/{rest_id}" if rest_id else None)
+    timestamp = x_article_timestamp(record, result)
+    raw_title = str(result.get("title") or "").strip()
+    title = raw_title or title_from_filename(Path(filename or "x-article"))
+    canonical_payload = {
+        "source_document_id": article_url or rest_id,
+        "title": title,
+        "author_handle": record.get("screen_name"),
+        "published_at": timestamp.value.isoformat() if timestamp.value else None,
+        "body_text": body_text,
+    }
+    content_hash = stable_json_hash(canonical_payload)
+    source_document_id = article_url or (f"x_article:{rest_id}" if rest_id else f"x_article:{content_hash}")
+    media_urls = image_urls_from_value(
+        {"cover_media": result.get("cover_media"), "media_entities": result.get("media_entities")}
+    )
+    block_cashtags = unique_preserving_order(tag for block in blocks for tag in block.cashtags)
+    block_urls = unique_preserving_order(url for block in blocks for url in block.urls)
+
+    metadata = {
+        "parser": "x_article_export_v1",
+        "schema_version": X_ARTICLE_MARKDOWN_SCHEMA,
+        "filename": filename,
+        "article_id": rest_id or result.get("id"),
+        "parent_tweet_id": str(record.get("id") or "") or None,
+        "parent_tweet_url": record.get("url"),
+        "timestamp": timestamp.as_metadata(),
+        "summary_text": normalize_text(str(result.get("summary_text") or "")),
+        "preview_text": normalize_text(str(result.get("preview_text") or "")),
+        "cashtags": block_cashtags,
+        "visible_urls": block_urls,
+        "media_urls": media_urls,
+        "block_count": len(blocks),
+        "source_document_id_strategy": "article_url" if article_url else "content_hash",
+    }
+    raw_payload = {
+        "format": "x_article_export_json",
+        "filename": filename,
+        "parent_tweet": record,
+        "article_result": result,
+    }
+    return ParsedXArticle(
+        source_document_id=source_document_id,
+        title=title,
+        source_name="X Articles",
+        author_name=record.get("name"),
+        author_handle=record.get("screen_name"),
+        author_id=str(record.get("user_id")) if record.get("user_id") is not None else None,
+        url=article_url,
+        parent_tweet_id=metadata["parent_tweet_id"],
+        parent_tweet_url=metadata["parent_tweet_url"],
+        published_at=timestamp.value,
+        raw_text=body_text,
+        body_text=body_text,
+        normalized_text=normalize_text(body_text),
+        blocks=blocks,
+        raw_payload=raw_payload,
+        metadata=metadata,
+        content_hash=content_hash,
+    )
+
+
+def parse_x_article_export_file(path: Path) -> ParsedXArticle:
+    return parse_x_article_export_payload(load_json(path), filename=path.name)
+
+
+def render_x_article_markdown(article: ParsedXArticle, *, original_filename: Optional[str] = None) -> str:
+    metadata = article.metadata
+    frontmatter = {
+        "research_memory_type": X_ARTICLE_RESEARCH_MEMORY_TYPE,
+        "schema_version": X_ARTICLE_MARKDOWN_SCHEMA,
+        "title": article.title,
+        "source": article.source_name,
+        "author": article.author_name or "",
+        "author_handle": article.author_handle or "",
+        "author_id": article.author_id or "",
+        "url": article.url or "",
+        "published_at": article.published_at.isoformat() if article.published_at else "",
+        "source_document_id": article.source_document_id,
+        "article_id": metadata.get("article_id") or "",
+        "parent_tweet_id": article.parent_tweet_id or "",
+        "parent_tweet_url": article.parent_tweet_url or "",
+        "cashtags": ", ".join(metadata.get("cashtags") or []),
+        "media_urls": ", ".join(metadata.get("media_urls") or []),
+        "visible_urls": ", ".join(metadata.get("visible_urls") or []),
+        "summary_text": metadata.get("summary_text") or "",
+        "preview_text": metadata.get("preview_text") or "",
+        "original_filename": original_filename or metadata.get("filename") or "",
+        "canonical_content_hash": article.content_hash,
+    }
+    visible_metadata = [
+        f"Source: {article.source_name}",
+        f"Author: @{article.author_handle}" if article.author_handle else "Author: Unknown",
+        f"Published: {article.published_at.isoformat() if article.published_at else 'Unknown'}",
+    ]
+    if article.url:
+        visible_metadata.append(f"URL: {article.url}")
+    if article.parent_tweet_url:
+        visible_metadata.append(f"Parent tweet: {article.parent_tweet_url}")
+
+    sections = [
+        "---",
+        *[f"{key}: {quote_frontmatter_value(value)}" for key, value in frontmatter.items()],
+        "---",
+        "",
+        f"# {article.title}",
+        "",
+        *visible_metadata,
+        "",
+    ]
+    if metadata.get("summary_text"):
+        sections.extend(["## X Summary", "", str(metadata["summary_text"]).strip(), ""])
+    sections.extend([X_ARTICLE_MARKDOWN_BODY_HEADING, "", article.body_text.strip(), ""])
+    return "\n".join(sections)
+
+
+def write_x_article_markdown_file(
+    article: ParsedXArticle,
+    destination: Path,
+    *,
+    original_filename: Optional[str] = None,
+) -> Path:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(
+        render_x_article_markdown(article, original_filename=original_filename),
+        encoding="utf-8",
+    )
+    return destination
+
+
+def extract_x_article_markdown_body(body: str) -> str:
+    lines = body.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip() == X_ARTICLE_MARKDOWN_BODY_HEADING:
+            return "\n".join(lines[index + 1 :]).strip()
+    return body.strip()
+
+
+def split_frontmatter_list(value: Optional[str]) -> List[str]:
+    if not value:
+        return []
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
+def parse_x_article_markdown_file(path: Path) -> ParsedXArticle:
+    raw_text = strip_unsafe_text_chars(path.read_text(encoding="utf-8"))
+    frontmatter, body = parse_simple_frontmatter(raw_text)
+    if frontmatter.get("research_memory_type") != X_ARTICLE_RESEARCH_MEMORY_TYPE:
+        raise ValueError("Markdown file is not marked as an X Article export.")
+    body_text = extract_x_article_markdown_body(body)
+    if not normalize_text(body_text):
+        raise ValueError("X Article Markdown has no article body text.")
+
+    timestamp = first_found_timestamp(
+        parse_frontmatter_timestamp(frontmatter),
+        parse_visible_source_timestamp(body),
+        parse_filename_timestamp(path),
+    )
+    content_hash = frontmatter.get("canonical_content_hash") or stable_text_hash(body_text)
+    source_document_id = (
+        frontmatter.get("source_document_id")
+        or frontmatter.get("url")
+        or f"x_article:{content_hash}"
+    )
+    metadata = {
+        "parser": "x_article_markdown_v1",
+        "schema_version": frontmatter.get("schema_version") or X_ARTICLE_MARKDOWN_SCHEMA,
+        "filename": path.name,
+        "frontmatter": frontmatter,
+        "article_id": frontmatter.get("article_id") or None,
+        "parent_tweet_id": frontmatter.get("parent_tweet_id") or None,
+        "parent_tweet_url": frontmatter.get("parent_tweet_url") or None,
+        "timestamp": timestamp.as_metadata(),
+        "summary_text": frontmatter.get("summary_text") or "",
+        "preview_text": frontmatter.get("preview_text") or "",
+        "cashtags": split_frontmatter_list(frontmatter.get("cashtags")),
+        "visible_urls": split_frontmatter_list(frontmatter.get("visible_urls")),
+        "media_urls": split_frontmatter_list(frontmatter.get("media_urls")),
+        "source_document_id_strategy": "frontmatter",
+    }
+    blocks = [
+        ParsedXArticleBlock(index, block, [], [])
+        for index, block in enumerate(part for part in body_text.split("\n\n") if normalize_text(part))
+    ]
+    return ParsedXArticle(
+        source_document_id=source_document_id,
+        title=frontmatter.get("title") or first_markdown_heading(body) or title_from_filename(path),
+        source_name=frontmatter.get("source") or "X Articles",
+        author_name=frontmatter.get("author") or None,
+        author_handle=frontmatter.get("author_handle") or None,
+        author_id=frontmatter.get("author_id") or None,
+        url=frontmatter.get("url") or None,
+        parent_tweet_id=metadata["parent_tweet_id"],
+        parent_tweet_url=metadata["parent_tweet_url"],
+        published_at=timestamp.value,
+        raw_text=raw_text,
+        body_text=body_text,
+        normalized_text=normalize_text(body_text),
+        blocks=blocks,
+        raw_payload={
+            "format": "x_article_markdown",
+            "filename": path.name,
+            "frontmatter": frontmatter,
+            "raw_markdown": raw_text,
+        },
+        metadata=metadata,
+        content_hash=content_hash,
+    )
+
+
 def normalize_pdf_metadata(metadata: Any) -> Dict[str, str]:
     if not metadata:
         return {}
@@ -706,6 +1167,40 @@ def infer_pdf_source_name(pdf_metadata: Dict[str, str], normalized_text: str) ->
             continue
         return candidate
     return "Local PDF"
+
+
+def detect_tweet_article_link_candidates(
+    tweets: Iterable[ParsedTweet],
+) -> List[TweetArticleLinkCandidate]:
+    candidates: List[TweetArticleLinkCandidate] = []
+    seen = set()
+    for tweet in tweets:
+        article_urls = find_x_article_urls(tweet.raw_payload)
+        reasons: List[str] = []
+        if ARTICLE_WORD_RE.search(tweet.raw_text):
+            reasons.append("article_word")
+        if article_urls:
+            reasons.append("x_article_url")
+        if not reasons:
+            continue
+
+        article_url = article_urls[0] if article_urls else None
+        key = (tweet.source_document_id, article_url)
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(
+            TweetArticleLinkCandidate(
+                tweet_id=tweet.source_document_id,
+                tweet_url=tweet.url,
+                article_url=article_url,
+                author_handle=tweet.screen_name,
+                posted_at=tweet.created_at.isoformat() if tweet.created_at else None,
+                snippet=compact_snippet(tweet.raw_text),
+                reasons=reasons,
+            )
+        )
+    return candidates
 
 
 def parse_current_tweet_export(payload: Any) -> List[ParsedTweet]:

@@ -9,7 +9,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 from research_memory.config import database_url
-from research_memory.embeddings import embedding_to_pgvector
+from research_memory.embeddings import EmbeddingBatch, EmbeddingUsage, embedding_to_pgvector
 from research_memory.graph import (
     add_research_edge,
     add_theme_ticker_membership,
@@ -21,12 +21,17 @@ from research_memory.graph import (
 from research_memory.migrations import migration_files
 from research_memory.store import (
     create_theme,
+    detect_missing_languages,
+    embed_missing_translations,
     insert_document_quality_event,
+    ingest_x_article_markdown_file,
     mark_document_quality,
     search_documents_window,
     semantic_search_documents,
     theme_documents,
+    translate_missing_chunks,
 )
+from research_memory.translation import TranslationBatch, TranslationOutput, TranslationUsage
 
 
 @pytest.fixture
@@ -151,6 +156,49 @@ def current_quality_label(conn, document_id: int) -> str:
         return str(cur.fetchone()["quality_label"])
 
 
+def chunk_id_for_document(conn, document_id: int) -> int:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT id FROM document_chunks WHERE document_id = %s ORDER BY chunk_index LIMIT 1",
+            (document_id,),
+        )
+        return int(cur.fetchone()["id"])
+
+
+class FakeTranslationProvider:
+    def __init__(self, translated_text: str = "Memory demand is improving.") -> None:
+        self.translated_text = translated_text
+        self.calls = 0
+
+    def translate_texts(self, items, *, target_language: str, model: str, prompt_version: str):
+        self.calls += 1
+        return TranslationBatch(
+            translations=[
+                TranslationOutput(
+                    id=item.id,
+                    source_language=item.source_language,
+                    target_language=target_language,
+                    translated_text=self.translated_text,
+                    confidence=0.9,
+                    notes=f"{model}:{prompt_version}",
+                )
+                for item in items
+            ],
+            usage=TranslationUsage(input_tokens=10, output_tokens=5, total_tokens=15),
+        )
+
+
+class FakeEmbeddingProvider:
+    def __init__(self, vector: list[float]) -> None:
+        self.vector = vector
+
+    def embed_texts(self, texts, *, model: str, dimensions: int):
+        return EmbeddingBatch(
+            embeddings=[self.vector for _ in texts],
+            usage=EmbeddingUsage(prompt_tokens=len(texts), total_tokens=len(texts)),
+        )
+
+
 def test_current_quality_view_prefers_human_over_auto(pg_conn):
     document_id = insert_test_document(
         pg_conn,
@@ -191,6 +239,181 @@ def test_current_quality_view_prefers_human_over_auto(pg_conn):
     assert current_quality_label(pg_conn, document_id) == "high_signal"
 
 
+def test_translation_tables_exist(pg_conn):
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('chunk_translations') AS translations")
+        assert cur.fetchone()["translations"] == "chunk_translations"
+        cur.execute("SELECT to_regclass('chunk_translation_embeddings') AS embeddings")
+        assert cur.fetchone()["embeddings"] == "chunk_translation_embeddings"
+
+
+def test_detect_languages_and_translate_missing_are_idempotent(pg_conn):
+    document_id = insert_test_document(
+        pg_conn,
+        text="반도체수요가예상보다강하고메모리가격상승가능성이커지고있습니다",
+        source_document_id="korean-translate",
+        posted_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        quality_label="normal",
+    )
+
+    detection = detect_missing_languages(pg_conn, force=True)
+    provider = FakeTranslationProvider("Semiconductor demand is stronger than expected.")
+    result = translate_missing_chunks(
+        pg_conn,
+        provider=provider,
+        model="fake-translator",
+        prompt_version="test_prompt",
+        limit=10,
+        batch_size=5,
+    )
+    repeat = translate_missing_chunks(
+        pg_conn,
+        provider=provider,
+        model="fake-translator",
+        prompt_version="test_prompt",
+        limit=10,
+        batch_size=5,
+    )
+
+    assert detection.chunks_updated >= 1
+    assert result.chunks_translated == 1
+    assert repeat.chunks_seen == 0
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT ct.translated_text
+            FROM chunk_translations ct
+            JOIN document_chunks c ON c.id = ct.chunk_id
+            WHERE c.document_id = %s
+            """,
+            (document_id,),
+        )
+        assert cur.fetchone()["translated_text"] == "Semiconductor demand is stronger than expected."
+
+
+def test_translation_eligibility_skips_noise_by_default(pg_conn):
+    insert_test_document(
+        pg_conn,
+        text="ㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋ",
+        source_document_id="korean-noise",
+        posted_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        quality_label="noise",
+    )
+    normal_id = insert_test_document(
+        pg_conn,
+        text="반도체수요가예상보다강하고메모리가격상승가능성이커지고있습니다",
+        source_document_id="korean-normal",
+        posted_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        quality_label="normal",
+    )
+
+    detect_missing_languages(pg_conn, force=True)
+    result = translate_missing_chunks(
+        pg_conn,
+        provider=FakeTranslationProvider(),
+        model="fake-translator",
+        prompt_version="test_prompt",
+        limit=10,
+        batch_size=5,
+    )
+
+    assert result.chunks_translated == 1
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT chunk_id FROM chunk_translations")
+        assert int(cur.fetchone()["chunk_id"]) == chunk_id_for_document(pg_conn, normal_id)
+
+
+def test_search_matches_translated_text_and_returns_original(pg_conn):
+    document_id = insert_test_document(
+        pg_conn,
+        text="반도체수요가예상보다강하고메모리가격상승가능성이커지고있습니다",
+        source_document_id="translation-search",
+        posted_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        quality_label="normal",
+    )
+    detect_missing_languages(pg_conn, force=True)
+    translate_missing_chunks(
+        pg_conn,
+        provider=FakeTranslationProvider("Memory demand is improving quickly."),
+        model="fake-translator",
+        prompt_version="test_prompt",
+        limit=10,
+        batch_size=5,
+    )
+
+    results = search_documents_window(pg_conn, "memory demand", limit=5)
+
+    assert results[0]["document_id"] == document_id
+    assert results[0]["match_source"] == "translation_text"
+    assert "메모리" in results[0]["snippet"]
+    assert "Memory demand" in results[0]["translated_snippet"]
+
+
+def test_translation_embedding_can_power_semantic_search(pg_conn):
+    document_id = insert_test_document(
+        pg_conn,
+        text="반도체수요가예상보다강하고메모리가격상승가능성이커지고있습니다",
+        source_document_id="translation-vector",
+        posted_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        quality_label="normal",
+    )
+    query_vector = [1.0] + [0.0] * 1535
+    detect_missing_languages(pg_conn, force=True)
+    translate_missing_chunks(
+        pg_conn,
+        provider=FakeTranslationProvider("Memory demand is improving quickly."),
+        model="fake-translator",
+        prompt_version="test_prompt",
+        limit=10,
+        batch_size=5,
+    )
+    embed_missing_translations(
+        pg_conn,
+        provider=FakeEmbeddingProvider(query_vector),
+        target_language="en",
+        model="test-embed",
+        dimensions=1536,
+        batch_size=5,
+        limit=10,
+    )
+
+    results = semantic_search_documents(
+        pg_conn,
+        query_vector=query_vector,
+        embedding_model="test-embed",
+        limit=5,
+    )
+
+    assert results[0]["document_id"] == document_id
+    assert results[0]["match_source"] == "translation_embedding"
+    assert "Memory demand" in results[0]["translated_snippet"]
+
+
+def test_theme_lookup_can_match_translation_text(pg_conn):
+    document_id = insert_test_document(
+        pg_conn,
+        text="反導体需要急増利益率改善",
+        source_document_id="translation-theme",
+        posted_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        quality_label="normal",
+    )
+    create_theme(pg_conn, "Memory Recovery", aliases=["margin improvement"])
+    detect_missing_languages(pg_conn, force=True)
+    translate_missing_chunks(
+        pg_conn,
+        provider=FakeTranslationProvider("Semiconductor demand and margin improvement."),
+        model="fake-translator",
+        prompt_version="test_prompt",
+        limit=10,
+        batch_size=5,
+    )
+
+    results = theme_documents(pg_conn, "Memory Recovery", limit=5)
+
+    assert [result["document_id"] for result in results] == [document_id]
+    assert results[0]["match_source"] == "translation_text"
+
+
 def test_search_downranks_noise_but_does_not_hide_it(pg_conn):
     noise_id = insert_test_document(
         pg_conn,
@@ -227,6 +450,47 @@ def test_search_matches_document_titles(pg_conn):
 
     assert [result["document_id"] for result in results] == [document_id]
     assert results[0]["title"] == "Markets Daily: Nvidia and the red-hot chip rally"
+
+
+def test_x_article_ingestion_participates_in_search(pg_conn, tmp_path: Path):
+    path = tmp_path / "x-article.md"
+    path.write_text(
+        """---
+research_memory_type: "x_article_export"
+schema_version: "x_article_markdown_v1"
+title: "SIVE CPO Laser Chokepoint"
+source: "X Articles"
+author: "Alea"
+author_handle: "aleabitoreddit"
+url: "https://x.com/i/article/2056688641448321024"
+published_at: "2026-05-19T10:59:03+00:00"
+source_document_id: "https://x.com/i/article/2056688641448321024"
+canonical_content_hash: "hash:x-article"
+---
+
+# SIVE CPO Laser Chokepoint
+
+## Article Body
+
+Sivers Photonics maps to $SIVE optical CPO supply-chain customers.
+""",
+        encoding="utf-8",
+    )
+
+    result = ingest_x_article_markdown_file(pg_conn, path)
+    rows = search_documents_window(pg_conn, "Sivers Photonics CPO", limit=5)
+
+    assert result.documents_inserted == 1
+    assert any(
+        row["source_document_id"] == "https://x.com/i/article/2056688641448321024"
+        for row in rows
+    )
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            "SELECT document_type FROM documents WHERE source_document_id = %s",
+            ("https://x.com/i/article/2056688641448321024",),
+        )
+        assert cur.fetchone()["document_type"] == "x_article"
 
 
 def test_search_adds_neighbor_chunks_for_long_form_documents(pg_conn):

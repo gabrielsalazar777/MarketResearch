@@ -12,6 +12,8 @@ DEFAULT_DATABASE_URL = (
 DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
 DEFAULT_EMBEDDING_DIMENSIONS = 1536
 DEFAULT_EMBEDDING_BATCH_SIZE = 64
+DEFAULT_TRANSLATION_MODEL = "gpt-5-mini"
+DEFAULT_TRANSLATION_BATCH_SIZE = 20
 
 
 def dotenv_candidates() -> Iterable[Path]:
@@ -88,3 +90,12 @@ def embedding_dimensions() -> int:
 def embedding_batch_size() -> int:
     value = env_value("RESEARCH_MEMORY_EMBEDDING_BATCH_SIZE")
     return int(value) if value else DEFAULT_EMBEDDING_BATCH_SIZE
+
+
+def translation_model() -> str:
+    return env_value("RESEARCH_MEMORY_TRANSLATION_MODEL") or DEFAULT_TRANSLATION_MODEL
+
+
+def translation_batch_size() -> int:
+    value = env_value("RESEARCH_MEMORY_TRANSLATION_BATCH_SIZE")
+    return int(value) if value else DEFAULT_TRANSLATION_BATCH_SIZE

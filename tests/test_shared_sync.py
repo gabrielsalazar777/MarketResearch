@@ -67,6 +67,18 @@ def test_processed_file_kind_accepts_supported_processed_paths():
     assert shared_sync.processed_file_kind(Path("inbox/tweets/x.json")) is None
 
 
+def test_processed_file_kind_detects_marked_x_article_markdown(tmp_path: Path):
+    relative_path = Path("data/processed/articles/x-article.md")
+    absolute_path = tmp_path / relative_path
+    absolute_path.parent.mkdir(parents=True)
+    absolute_path.write_text(
+        '---\nresearch_memory_type: "x_article_export"\n---\n\n# Article\n\n## Article Body\n\nBody',
+        encoding="utf-8",
+    )
+
+    assert shared_sync.processed_file_kind(relative_path, absolute_path) == "x_article"
+
+
 def test_should_ingest_file_skips_same_path_or_same_content(tmp_path: Path):
     repo_dir = tmp_path
     relative_path = Path("data/processed/tweets/sample.json")
@@ -207,6 +219,49 @@ def test_sync_shared_processed_evidence_ingests_newsletter_markdown(
 
     assert result.files_ingested == 1
     assert result.results[0].evidence_kind == "newsletter_markdown"
+
+
+def test_sync_shared_processed_evidence_ingests_x_article_markdown(
+    tmp_path: Path,
+    monkeypatch,
+):
+    relative_path = Path("data/processed/articles/x-article.md")
+    absolute_path = tmp_path / relative_path
+    absolute_path.parent.mkdir(parents=True)
+    absolute_path.write_text(
+        '---\nresearch_memory_type: "x_article_export"\n---\n\n# X Article\n\n'
+        "## Article Body\n\n$SIVE article body",
+        encoding="utf-8",
+    )
+    runner = FakeGitRunner(tracked_paths=[relative_path.as_posix()])
+
+    def fake_ingest_x_article_markdown_file(_conn, path):
+        assert path == absolute_path
+        return IngestionResult(
+            run_id="run",
+            documents_seen=1,
+            documents_inserted=1,
+            documents_updated=0,
+            mentions_created=1,
+            entities_seen=1,
+        )
+
+    monkeypatch.setattr(
+        shared_sync,
+        "ingest_x_article_markdown_file",
+        fake_ingest_x_article_markdown_file,
+    )
+
+    result = shared_sync.sync_shared_processed_evidence(
+        FakeConnection(),
+        repo_dir=tmp_path,
+        base_dir=tmp_path / "research-memory",
+        skip_pull=True,
+        runner=runner,
+    )
+
+    assert result.files_ingested == 1
+    assert result.results[0].evidence_kind == "x_article"
 
 
 def test_sync_shared_processed_evidence_can_include_local_untracked_files(

@@ -11,7 +11,14 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from .cleaning import clean_tweet_records, load_json, write_json
-from .config import embedding_batch_size, embedding_dimensions, embedding_model, env_value
+from .config import (
+    embedding_batch_size,
+    embedding_dimensions,
+    embedding_model,
+    env_value,
+    translation_batch_size,
+    translation_model,
+)
 from .db import connect, ping
 from .email_sanitizer import sanitize_eml_file
 from .embeddings import OpenAIEmbeddingClient
@@ -31,17 +38,21 @@ from .graph import (
 )
 from .inbox import ensure_inbox_dirs, ingest_inbox
 from .migrations import apply_migrations
+from .parsers import is_x_article_markdown_file
 from .quality import DEFAULT_SCORER_VERSION
 from .shared_sync import result_to_dict, sync_shared_processed_evidence
 from .store import (
     create_theme,
+    detect_missing_languages,
     embed_missing_chunks,
+    embed_missing_translations,
     hybrid_search_documents,
     ingest_markdown_file,
     ingest_newsletter_email_file,
     ingest_newsletter_markdown_file,
     ingest_pdf_file,
     ingest_tweet_file,
+    ingest_x_article_markdown_file,
     list_themes,
     mark_document_quality,
     search_documents_window,
@@ -49,7 +60,9 @@ from .store import (
     source_account_documents,
     theme_documents,
     ticker_documents,
+    translate_missing_chunks,
 )
+from .translation import DEFAULT_TRANSLATION_PROMPT_VERSION, OpenAITranslationClient
 
 
 def print_json(payload: Any) -> None:
@@ -68,6 +81,8 @@ def print_results(results: Iterable[Dict[str, Any]]) -> None:
         if result.get("title"):
             print(f"   title: {result['title']}")
         print(f"   reason: {result.get('reason_returned')} | directness: {result.get('directness')}")
+        if result.get("match_source"):
+            print(f"   match_source: {result['match_source']}")
         if result.get("retrieval_modes"):
             print(f"   retrieval: {', '.join(result['retrieval_modes'])}")
         if result.get("matched"):
@@ -89,6 +104,9 @@ def print_results(results: Iterable[Dict[str, Any]]) -> None:
         if result.get("url"):
             print(f"   url: {result['url']}")
         print(f"   snippet: {result.get('snippet') or ''}")
+        if result.get("translated_snippet"):
+            language = result.get("translation_language") or "translated"
+            print(f"   {language}_translation: {result['translated_snippet']}")
         if result.get("context_before") or result.get("context_after"):
             before_count = len(result.get("context_before") or [])
             after_count = len(result.get("context_after") or [])
@@ -97,6 +115,34 @@ def print_results(results: Iterable[Dict[str, Any]]) -> None:
             print(f"   full_document_chunks: {len(result['full_document_chunks'])}")
     if not found:
         print("No results.")
+
+
+def print_article_link_candidates(candidates: Iterable[Dict[str, Any]], *, indent: str = "") -> None:
+    items = list(candidates)
+    if not items:
+        print(f"{indent}X Article links to review: none found.")
+        return
+    print(f"{indent}X Article links to review:")
+    for item in items:
+        link = item.get("article_url") or item.get("tweet_url") or "(no link)"
+        author = f"@{item['author_handle']}" if item.get("author_handle") else "unknown author"
+        reasons = ", ".join(item.get("reasons") or [])
+        print(f"{indent}- {link}")
+        print(
+            f"{indent}  tweet={item.get('tweet_url') or item.get('tweet_id')} | "
+            f"{author} | {item.get('posted_at') or 'unknown time'} | reasons={reasons}"
+        )
+
+
+def article_link_candidates_from_results(results: Iterable[Any]) -> List[Dict[str, Any]]:
+    candidates: List[Dict[str, Any]] = []
+    for item in results:
+        if isinstance(item, dict):
+            item_candidates = item.get("article_link_candidates") or []
+        else:
+            item_candidates = getattr(item, "article_link_candidates", []) or []
+        candidates.extend(dict(candidate) for candidate in item_candidates)
+    return candidates
 
 
 def add_common_result_flags(parser: argparse.ArgumentParser) -> None:
@@ -176,7 +222,10 @@ def cmd_ingest_tweets(args: argparse.Namespace) -> int:
 def cmd_ingest_markdown(args: argparse.Namespace) -> int:
     input_path = Path(args.input)
     with connect() as conn:
-        result = ingest_markdown_file(conn, input_path)
+        if is_x_article_markdown_file(input_path):
+            result = ingest_x_article_markdown_file(conn, input_path)
+        else:
+            result = ingest_markdown_file(conn, input_path)
     print_json(result.__dict__)
     return 0
 
@@ -230,6 +279,73 @@ def cmd_embed_chunks(args: argparse.Namespace) -> int:
             limit=args.limit,
         )
     print_json(result.__dict__)
+    return 0
+
+
+def cmd_detect_languages(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        result = detect_missing_languages(
+            conn,
+            limit=args.limit,
+            force=args.force,
+        )
+    print_json(result.__dict__) if args.json else print(
+        "Language detection complete: "
+        f"{result.documents_updated} document(s), {result.chunks_updated} chunk(s), "
+        f"languages={result.languages}"
+    )
+    return 0
+
+
+def cmd_translate_missing(args: argparse.Namespace) -> int:
+    model = args.model or translation_model()
+    batch_size = args.batch_size or translation_batch_size()
+    provider = None if args.dry_run else OpenAITranslationClient.from_env()
+    languages = args.language or ["ko", "ja", "cjk", "mixed_ja_ko"]
+    document_type = None if args.document_type == "all" else args.document_type
+    with connect() as conn:
+        result = translate_missing_chunks(
+            conn,
+            provider=provider,
+            target_language=args.target,
+            model=model,
+            prompt_version=args.prompt_version,
+            limit=args.limit,
+            batch_size=batch_size,
+            include_noise=args.include_noise,
+            force=args.force,
+            document_type=document_type,
+            languages=languages,
+            dry_run=args.dry_run,
+        )
+    print_json(result.__dict__) if args.json else print(
+        "Translation complete: "
+        f"{result.chunks_translated}/{result.chunks_seen} chunk(s), "
+        f"batches={result.batches}, model={result.model}."
+    )
+    return 0
+
+
+def cmd_embed_translations(args: argparse.Namespace) -> int:
+    model = args.model or embedding_model()
+    dimensions = args.dimensions or embedding_dimensions()
+    batch_size = args.batch_size or embedding_batch_size()
+    provider = OpenAIEmbeddingClient.from_env()
+    with connect() as conn:
+        result = embed_missing_translations(
+            conn,
+            provider=provider,
+            target_language=args.target,
+            model=model,
+            dimensions=dimensions,
+            batch_size=batch_size,
+            limit=args.limit,
+        )
+    print_json(result.__dict__) if args.json else print(
+        "Translation embeddings complete: "
+        f"{result.translations_embedded}/{result.translations_seen} translation(s), "
+        f"batches={result.batches}, model={result.model}."
+    )
     return 0
 
 
@@ -299,7 +415,10 @@ def cmd_ingest_inbox(args: argparse.Namespace) -> int:
         print(f"Log: {result.log_path}")
         if result.files_seen == 0:
             print(f"Drop tweet JSON files into {base_dir / 'inbox' / 'tweets'}")
-            print(f"Drop Markdown articles into {base_dir / 'inbox' / 'articles'}")
+            print(
+                "Drop Markdown articles or X Article export JSON files into "
+                f"{base_dir / 'inbox' / 'articles'}"
+            )
             print(f"Drop PDFs into {base_dir / 'inbox' / 'pdfs'}")
             print(f"Drop newsletter .eml files into {base_dir / 'inbox' / 'newsletters'}")
         for item in result.results:
@@ -320,7 +439,22 @@ def cmd_ingest_inbox(args: argparse.Namespace) -> int:
                     )
             elif item.error:
                 print(f"  error={item.error}")
+        candidates = article_link_candidates_from_results(result.results)
+        if candidates and not args.hide_article_candidates:
+            print("")
+            print_article_link_candidates(candidates)
     return 1 if result.files_failed else 0
+
+
+def cmd_article_candidates_from_log(args: argparse.Namespace) -> int:
+    log_path = Path(args.log)
+    payload = json.loads(log_path.read_text(encoding="utf-8"))
+    candidates = article_link_candidates_from_results(payload.get("results") or [])
+    if args.json:
+        print_json({"article_link_candidates": candidates})
+    else:
+        print_article_link_candidates(candidates)
+    return 0
 
 
 def cmd_sync_gmail_newsletters(args: argparse.Namespace) -> int:
@@ -374,12 +508,42 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
             include_untracked=args.include_untracked,
             before_ingest=None if args.skip_migrate else apply_migrations,
         )
+        language_result = detect_missing_languages(conn, limit=args.language_limit)
         quality_result = score_documents_quality(
             conn,
             limit=args.quality_limit,
             scorer_version=args.scorer_version,
             rescore=False,
         )
+        conn.commit()
+    translation_payload: Dict[str, Any] = {"status": "skipped", "reason": "disabled"}
+    if not args.no_translate:
+        if env_value("OPENAI_API_KEY", "OPENAI_KEY"):
+            translation_provider = OpenAITranslationClient.from_env()
+            try:
+                with connect() as conn:
+                    translation_result = translate_missing_chunks(
+                        conn,
+                        provider=translation_provider,
+                        target_language=args.translation_target,
+                        model=args.translation_model or translation_model(),
+                        prompt_version=args.translation_prompt_version,
+                        limit=args.translation_limit,
+                        batch_size=args.translation_batch_size or translation_batch_size(),
+                        include_noise=args.include_noise_translations,
+                    )
+                translation_payload = {"status": "ok", **translation_result.__dict__}
+            except Exception as exc:
+                translation_payload = {
+                    "status": "failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+        else:
+            translation_payload = {
+                "status": "skipped",
+                "reason": "missing_openai_key",
+            }
+    with connect() as conn:
         graph_result = sync_age_graph(conn)
         conn.commit()
     embedding_payload: Dict[str, Any] = {"status": "skipped", "reason": "disabled"}
@@ -401,12 +565,44 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
                 "status": "skipped",
                 "reason": "missing_openai_key",
             }
+    translation_embedding_payload: Dict[str, Any] = {"status": "skipped", "reason": "disabled"}
+    if not args.no_embed:
+        if env_value("OPENAI_API_KEY", "OPENAI_KEY"):
+            provider = OpenAIEmbeddingClient.from_env()
+            try:
+                with connect() as conn:
+                    translation_embedding_result = embed_missing_translations(
+                        conn,
+                        provider=provider,
+                        target_language=args.translation_target,
+                        model=args.model or embedding_model(),
+                        dimensions=args.dimensions or embedding_dimensions(),
+                        batch_size=args.batch_size or embedding_batch_size(),
+                        limit=args.translation_embed_limit,
+                    )
+                translation_embedding_payload = {
+                    "status": "ok",
+                    **translation_embedding_result.__dict__,
+                }
+            except Exception as exc:
+                translation_embedding_payload = {
+                    "status": "failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+        else:
+            translation_embedding_payload = {
+                "status": "skipped",
+                "reason": "missing_openai_key",
+            }
 
     payload = {
         "shared_evidence": result_to_dict(result),
+        "language_detection": language_result.__dict__,
         "quality": quality_result.__dict__,
+        "translations": translation_payload,
         "graph": asdict(graph_result),
         "embeddings": embedding_payload,
+        "translation_embeddings": translation_embedding_payload,
     }
     if args.json:
         print_json(payload)
@@ -425,9 +621,24 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
             )
             print(f"- {item.status}: {item.relative_path} ({detail})")
         print(
+            "Language detection: "
+            f"{language_result.documents_updated} document(s), "
+            f"{language_result.chunks_updated} chunk(s), languages={language_result.languages}"
+        )
+        print(
             "Quality scoring: "
             f"{quality_result.events_inserted} event(s), labels={quality_result.labels}"
         )
+        if translation_payload["status"] == "ok":
+            print(
+                "Translations: "
+                f"{translation_payload['chunks_translated']} translated, "
+                f"{translation_payload['chunks_seen']} seen."
+            )
+        elif translation_payload["status"] == "failed":
+            print(f"Translations failed: {translation_payload['error']}")
+        else:
+            print(f"Translations skipped: {translation_payload['reason']}")
         print(
             "Graph sync: "
             f"{graph_result.nodes_created} nodes, {graph_result.edges_created} edges."
@@ -440,6 +651,20 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
             )
         else:
             print(f"Embeddings skipped: {embedding_payload['reason']}")
+        if translation_embedding_payload["status"] == "ok":
+            print(
+                "Translation embeddings: "
+                f"{translation_embedding_payload['translations_embedded']} embedded, "
+                f"{translation_embedding_payload['translations_seen']} seen."
+            )
+        elif translation_embedding_payload["status"] == "failed":
+            print(f"Translation embeddings failed: {translation_embedding_payload['error']}")
+        else:
+            print(f"Translation embeddings skipped: {translation_embedding_payload['reason']}")
+        candidates = article_link_candidates_from_results(result.results)
+        if candidates:
+            print("")
+            print_article_link_candidates(candidates)
     return 1 if result.files_failed else 0
 
 
@@ -468,6 +693,7 @@ def cmd_hybrid_search(args: argparse.Namespace) -> int:
             conn,
             args.query,
             query_vector=batch.embeddings[0],
+            embedding_model=model,
             limit=args.limit,
             since=parse_datetime_arg(args.since),
             until=parse_datetime_arg(args.until),
@@ -714,6 +940,78 @@ def build_parser() -> argparse.ArgumentParser:
     )
     embed.set_defaults(func=cmd_embed_chunks)
 
+    detect = sub.add_parser("detect-languages", help="Detect document/chunk language buckets.")
+    detect.add_argument(
+        "--limit",
+        type=int,
+        default=10000,
+        help="Maximum documents and chunks to inspect. Defaults to 10000.",
+    )
+    detect.add_argument("--force", action="store_true", help="Refresh existing detection metadata.")
+    detect.add_argument("--json", action="store_true", help="Print JSON output.")
+    detect.set_defaults(func=cmd_detect_languages)
+
+    translate = sub.add_parser("translate-missing", help="Translate missing non-English tweet chunks.")
+    translate.add_argument("--target", default="en", help="Target language. Defaults to en.")
+    translate.add_argument(
+        "--limit",
+        type=int,
+        default=500,
+        help="Maximum chunks to translate. Defaults to 500.",
+    )
+    translate.add_argument(
+        "--batch-size",
+        type=int,
+        help="Translation batch size. Defaults to environment/config.",
+    )
+    translate.add_argument("--model", help="Translation model. Defaults to environment/config.")
+    translate.add_argument(
+        "--prompt-version",
+        default=DEFAULT_TRANSLATION_PROMPT_VERSION,
+        help="Translation prompt version to record.",
+    )
+    translate.add_argument(
+        "--document-type",
+        default="tweet",
+        help="Document type to translate, or 'all'. Defaults to tweet.",
+    )
+    translate.add_argument(
+        "--language",
+        action="append",
+        choices=["ko", "ja", "cjk", "mixed_ja_ko", "latin", "unknown"],
+        help="Language bucket to translate; can be repeated.",
+    )
+    translate.add_argument("--include-noise", action="store_true", help="Translate noise documents too.")
+    translate.add_argument("--force", action="store_true", help="Refresh current-hash translations.")
+    translate.add_argument("--dry-run", action="store_true", help="Count eligible chunks without API calls.")
+    translate.add_argument("--json", action="store_true", help="Print JSON output.")
+    translate.set_defaults(func=cmd_translate_missing)
+
+    embed_translations = sub.add_parser(
+        "embed-translations",
+        help="Generate embeddings for translated chunk text.",
+    )
+    embed_translations.add_argument("--target", default="en", help="Target language. Defaults to en.")
+    embed_translations.add_argument(
+        "--limit",
+        type=int,
+        default=500,
+        help="Maximum translations to embed. Defaults to 500.",
+    )
+    embed_translations.add_argument(
+        "--batch-size",
+        type=int,
+        help="OpenAI embedding batch size. Defaults to environment/config.",
+    )
+    embed_translations.add_argument("--model", help="Embedding model. Defaults to environment/config.")
+    embed_translations.add_argument(
+        "--dimensions",
+        type=int,
+        help="Embedding dimensions. Current schema expects 1536.",
+    )
+    embed_translations.add_argument("--json", action="store_true", help="Print JSON output.")
+    embed_translations.set_defaults(func=cmd_embed_translations)
+
     score = sub.add_parser("score-quality", help="Auto-score document quality.")
     score.add_argument(
         "--limit",
@@ -771,8 +1069,21 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not apply migrations before ingesting.",
     )
+    inbox.add_argument(
+        "--hide-article-candidates",
+        action="store_true",
+        help="Do not print X Article candidate links from this ingest run.",
+    )
     inbox.add_argument("--json", action="store_true", help="Print JSON output.")
     inbox.set_defaults(func=cmd_ingest_inbox)
+
+    article_candidates = sub.add_parser(
+        "article-candidates-from-log",
+        help="Print X Article candidate links from an ingest-inbox log.",
+    )
+    article_candidates.add_argument("log", help="Path to an ingest-inbox JSON log.")
+    article_candidates.add_argument("--json", action="store_true", help="Print JSON output.")
+    article_candidates.set_defaults(func=cmd_article_candidates_from_log)
 
     gmail_sync = sub.add_parser(
         "sync-gmail-newsletters",
@@ -868,9 +1179,52 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum documents to quality-score after ingestion.",
     )
     shared_sync.add_argument(
+        "--language-limit",
+        type=int,
+        default=10000,
+        help="Maximum documents/chunks to language-detect after ingestion.",
+    )
+    shared_sync.add_argument(
         "--scorer-version",
         default=DEFAULT_SCORER_VERSION,
         help="Auto scorer version to record.",
+    )
+    shared_sync.add_argument("--no-translate", action="store_true", help="Skip translation.")
+    shared_sync.add_argument(
+        "--translation-target",
+        default="en",
+        help="Translation target language. Defaults to en.",
+    )
+    shared_sync.add_argument(
+        "--translation-limit",
+        type=int,
+        default=500,
+        help="Maximum chunks to translate after ingestion.",
+    )
+    shared_sync.add_argument(
+        "--translation-embed-limit",
+        type=int,
+        default=500,
+        help="Maximum translated chunks to embed after ingestion.",
+    )
+    shared_sync.add_argument(
+        "--translation-batch-size",
+        type=int,
+        help="Translation batch size. Defaults to environment/config.",
+    )
+    shared_sync.add_argument(
+        "--translation-model",
+        help="Translation model. Defaults to environment/config.",
+    )
+    shared_sync.add_argument(
+        "--translation-prompt-version",
+        default=DEFAULT_TRANSLATION_PROMPT_VERSION,
+        help="Translation prompt version to record.",
+    )
+    shared_sync.add_argument(
+        "--include-noise-translations",
+        action="store_true",
+        help="Translate chunks from noise documents too.",
     )
     shared_sync.add_argument(
         "--embed-limit",

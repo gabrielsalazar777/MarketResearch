@@ -83,11 +83,17 @@ python scripts/verify_inbox_ingest.py --preflight --current "$DOCS_BEFORE"
 
 EMBED_LIMIT="${RESEARCH_MEMORY_EMBED_LIMIT:-500}"
 QUALITY_LIMIT="${RESEARCH_MEMORY_QUALITY_LIMIT:-1000}"
+LANGUAGE_LIMIT="${RESEARCH_MEMORY_LANGUAGE_LIMIT:-10000}"
+TRANSLATION_LIMIT="${RESEARCH_MEMORY_TRANSLATION_LIMIT:-500}"
+TRANSLATION_EMBED_LIMIT="${RESEARCH_MEMORY_TRANSLATION_EMBED_LIMIT:-500}"
 research-memory sync-shared-evidence \
   --repo-dir . \
   --base-dir . \
   --skip-migrate \
+  --language-limit "$LANGUAGE_LIMIT" \
   --quality-limit "$QUALITY_LIMIT" \
+  --translation-limit "$TRANSLATION_LIMIT" \
+  --translation-embed-limit "$TRANSLATION_EMBED_LIMIT" \
   --embed-limit "$EMBED_LIMIT"
 DOCS_AFTER="$(python scripts/docker_document_count.py)"
 python scripts/verify_inbox_ingest.py --update --current "$DOCS_AFTER"

@@ -12,13 +12,20 @@ from typing import Callable, List, Optional
 
 from psycopg import Connection
 
-from .parsers import parse_newsletter_email_file, write_newsletter_markdown_file
+from .parsers import (
+    is_x_article_markdown_file,
+    parse_newsletter_email_file,
+    parse_x_article_export_file,
+    write_newsletter_markdown_file,
+    write_x_article_markdown_file,
+)
 from .store import (
     IngestionResult,
     ingest_markdown_file,
     ingest_newsletter_markdown_file,
     ingest_pdf_file,
     ingest_tweet_file,
+    ingest_x_article_markdown_file,
 )
 
 
@@ -36,6 +43,7 @@ class InboxFileResult:
     sanitize_email_replacements: int = 0
     sanitize_url_replacements: int = 0
     sanitize_dropped_headers: int = 0
+    article_link_candidates: List[dict] = field(default_factory=list)
     error: str = ""
 
 
@@ -88,6 +96,18 @@ def newsletter_markdown_source(source: Path) -> Path:
     return source.with_suffix(".md")
 
 
+def x_article_markdown_source(source: Path) -> Path:
+    return source.with_suffix(".md")
+
+
+def article_ingest_kind_and_func(
+    source: Path,
+) -> tuple[str, Callable[[Connection, Path], IngestionResult]]:
+    if is_x_article_markdown_file(source):
+        return "x_article", ingest_x_article_markdown_file
+    return "article_markdown", ingest_markdown_file
+
+
 def process_newsletter_email(
     conn: Connection,
     source: Path,
@@ -119,6 +139,33 @@ def process_newsletter_email(
         "sanitize_url_replacements": int(sanitization.get("url_replacements") or 0),
         "sanitize_dropped_headers": 0,
     }
+
+
+def process_x_article_export(
+    conn: Connection,
+    source: Path,
+    processed_dir: Path,
+    stamp: str,
+) -> tuple[IngestionResult, Path, dict]:
+    article = parse_x_article_export_file(source)
+    destination = unique_destination(
+        processed_dir,
+        x_article_markdown_source(source),
+        stamp,
+    )
+    write_x_article_markdown_file(
+        article,
+        destination,
+        original_filename=source.name,
+    )
+    try:
+        ingestion = ingest_x_article_markdown_file(conn, destination)
+    except Exception:
+        if destination.exists():
+            destination.unlink()
+        raise
+    source.unlink()
+    return ingestion, destination, {}
 
 
 def process_regular_file(
@@ -156,22 +203,34 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
     files.extend(
         (
             source,
-            "article_markdown",
+            source_kind,
             base_dir / "data" / "processed" / "articles",
             base_dir / "data" / "failed" / "articles",
-            ingest_markdown_file,
+            ingest_func,
         )
         for source in sorted(article_inbox_dir.glob("*.md"))
+        for source_kind, ingest_func in [article_ingest_kind_and_func(source)]
     )
     files.extend(
         (
             source,
-            "article_markdown",
+            source_kind,
             base_dir / "data" / "processed" / "articles",
             base_dir / "data" / "failed" / "articles",
-            ingest_markdown_file,
+            ingest_func,
         )
         for source in sorted(article_inbox_dir.glob("*.markdown"))
+        for source_kind, ingest_func in [article_ingest_kind_and_func(source)]
+    )
+    files.extend(
+        (
+            source,
+            "x_article",
+            base_dir / "data" / "processed" / "articles",
+            base_dir / "data" / "failed" / "articles",
+            None,
+        )
+        for source in sorted(article_inbox_dir.glob("*.json"))
     )
     files.extend(
         (
@@ -208,6 +267,14 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
                     stamp,
                 )
                 created_destination = destination
+            elif source_kind == "x_article" and source.suffix.lower() == ".json":
+                ingestion, destination, sanitize_counts = process_x_article_export(
+                    conn,
+                    source,
+                    processed_dir,
+                    stamp,
+                )
+                created_destination = destination
             else:
                 assert ingest_func is not None
                 ingestion, destination, sanitize_counts = process_regular_file(
@@ -227,6 +294,7 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
                     documents_updated=ingestion.documents_updated,
                     mentions_created=ingestion.mentions_created,
                     entities_seen=ingestion.entities_seen,
+                    article_link_candidates=ingestion.article_link_candidates,
                     **sanitize_counts,
                 )
             )

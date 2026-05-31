@@ -102,7 +102,13 @@ set "QUALITY_LIMIT=%RESEARCH_MEMORY_QUALITY_LIMIT%"
 if "%QUALITY_LIMIT%"=="" set "QUALITY_LIMIT=1000"
 set "EMBED_LIMIT=%RESEARCH_MEMORY_EMBED_LIMIT%"
 if "%EMBED_LIMIT%"=="" set "EMBED_LIMIT=500"
-research-memory sync-shared-evidence --repo-dir . --base-dir . --skip-migrate --quality-limit %QUALITY_LIMIT% --embed-limit %EMBED_LIMIT%
+set "LANGUAGE_LIMIT=%RESEARCH_MEMORY_LANGUAGE_LIMIT%"
+if "%LANGUAGE_LIMIT%"=="" set "LANGUAGE_LIMIT=10000"
+set "TRANSLATION_LIMIT=%RESEARCH_MEMORY_TRANSLATION_LIMIT%"
+if "%TRANSLATION_LIMIT%"=="" set "TRANSLATION_LIMIT=500"
+set "TRANSLATION_EMBED_LIMIT=%RESEARCH_MEMORY_TRANSLATION_EMBED_LIMIT%"
+if "%TRANSLATION_EMBED_LIMIT%"=="" set "TRANSLATION_EMBED_LIMIT=500"
+research-memory sync-shared-evidence --repo-dir . --base-dir . --skip-migrate --language-limit %LANGUAGE_LIMIT% --quality-limit %QUALITY_LIMIT% --translation-limit %TRANSLATION_LIMIT% --translation-embed-limit %TRANSLATION_EMBED_LIMIT% --embed-limit %EMBED_LIMIT%
 if errorlevel 1 goto fail
 
 for /f %%i in ('python scripts\docker_document_count.py') do set "DOCS_AFTER=%%i"

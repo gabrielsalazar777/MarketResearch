@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -15,16 +15,26 @@ from psycopg.types.json import Jsonb
 from .cleaning import compact_snippet, load_json, normalize_text, split_text_chunks
 from .embeddings import EmbeddingProvider, embedding_to_pgvector
 from .entities import ExtractedMention, extract_cashtags, normalize_alias, normalize_ticker
+from .language import (
+    DETECTOR_VERSION,
+    TRANSLATABLE_LANGUAGE_BUCKETS,
+    detect_language,
+    is_translatable_bucket,
+)
 from .parsers import (
     ParsedMarkdownArticle,
     ParsedNewsletterEmail,
     ParsedPdfDocument,
     ParsedTweet,
+    ParsedXArticle,
+    detect_tweet_article_link_candidates,
     parse_current_tweet_export,
     parse_markdown_article_file,
     parse_newsletter_email_file,
     parse_newsletter_markdown_file,
     parse_pdf_file,
+    parse_x_article_markdown_file,
+    stable_text_hash,
 )
 from .quality import (
     DEFAULT_SCORER_VERSION,
@@ -32,6 +42,11 @@ from .quality import (
     quality_hybrid_multiplier,
     score_document_quality,
     validate_quality_label,
+)
+from .translation import (
+    DEFAULT_TRANSLATION_PROMPT_VERSION,
+    TranslationInput,
+    TranslationProvider,
 )
 
 
@@ -43,6 +58,7 @@ class IngestionResult:
     documents_updated: int
     mentions_created: int
     entities_seen: int
+    article_link_candidates: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -62,6 +78,42 @@ class QualityScoringResult:
     events_inserted: int
     scorer_version: str
     labels: Dict[str, int]
+
+
+@dataclass(frozen=True)
+class LanguageDetectionResult:
+    documents_seen: int
+    documents_updated: int
+    chunks_seen: int
+    chunks_updated: int
+    detector_version: str
+    languages: Dict[str, int]
+
+
+@dataclass(frozen=True)
+class TranslationRunResult:
+    chunks_seen: int
+    chunks_translated: int
+    batches: int
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+    model: str
+    target_language: str
+    prompt_version: str
+    dry_run: bool = False
+
+
+@dataclass(frozen=True)
+class TranslationEmbeddingResult:
+    translations_seen: int
+    translations_embedded: int
+    batches: int
+    prompt_tokens: int
+    total_tokens: int
+    model: str
+    dimensions: int
+    target_language: str
 
 
 def utcnow() -> datetime:
@@ -174,6 +226,35 @@ def upsert_source_for_markdown_article(conn: Connection, article: ParsedMarkdown
                 article.author_handle,
                 article.url,
                 Jsonb({"parser": "markdown_article_v1"}),
+            ),
+        )
+        row = cur.fetchone()
+    return int(row["id"])
+
+
+def upsert_source_for_x_article(conn: Connection, article: ParsedXArticle) -> int:
+    handle = article.author_handle or "unknown"
+    source_key = f"x_article:{normalize_alias(handle)}"
+    source_url = f"https://x.com/{handle}" if handle != "unknown" else article.url
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO sources (source_key, source_type, name, handle, url, metadata)
+            VALUES (%s, 'x_article_author', %s, %s, %s, %s)
+            ON CONFLICT (source_key) DO UPDATE
+            SET name = EXCLUDED.name,
+                handle = EXCLUDED.handle,
+                url = coalesce(EXCLUDED.url, sources.url),
+                metadata = sources.metadata || EXCLUDED.metadata,
+                updated_at = now()
+            RETURNING id
+            """,
+            (
+                source_key,
+                article.author_name or article.source_name,
+                article.author_handle,
+                source_url,
+                Jsonb({"parser": "x_article_markdown_v1", "author_id": article.author_id}),
             ),
         )
         row = cur.fetchone()
@@ -519,6 +600,102 @@ def upsert_markdown_document(
     return int(existing["id"]), action
 
 
+def upsert_x_article_document(
+    conn: Connection,
+    *,
+    article: ParsedXArticle,
+    source_id: int,
+    run_id: str,
+) -> tuple[int, str]:
+    """Insert or update an exported X Article document. Returns (document_id, action)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, content_hash
+            FROM documents
+            WHERE document_type = 'x_article' AND source_document_id = %s
+            """,
+            (article.source_document_id,),
+        )
+        existing = cur.fetchone()
+        if existing is None:
+            cur.execute(
+                """
+                INSERT INTO documents (
+                  document_type, source_id, source_document_id, url,
+                  author_handle, author_name, author_id, title, raw_text,
+                  normalized_text, posted_at, raw_payload, metadata,
+                  content_hash, ingestion_run_id
+                )
+                VALUES (
+                  'x_article', %s, %s, %s,
+                  %s, %s, %s, %s, %s,
+                  %s, %s, %s, %s,
+                  %s, %s
+                )
+                RETURNING id
+                """,
+                (
+                    source_id,
+                    article.source_document_id,
+                    article.url,
+                    article.author_handle,
+                    article.author_name,
+                    article.author_id,
+                    article.title,
+                    article.raw_text,
+                    article.normalized_text,
+                    article.published_at,
+                    Jsonb(article.raw_payload),
+                    Jsonb(article.metadata),
+                    article.content_hash,
+                    run_id,
+                ),
+            )
+            row = cur.fetchone()
+            return int(row["id"]), "inserted"
+
+        action = "unchanged" if existing["content_hash"] == article.content_hash else "updated"
+        cur.execute(
+            """
+            UPDATE documents
+            SET source_id = %s,
+                url = %s,
+                author_handle = %s,
+                author_name = %s,
+                author_id = %s,
+                title = %s,
+                raw_text = %s,
+                normalized_text = %s,
+                posted_at = %s,
+                raw_payload = %s,
+                metadata = %s,
+                content_hash = %s,
+                ingestion_run_id = %s,
+                updated_at = now()
+            WHERE id = %s
+            RETURNING id
+            """,
+            (
+                source_id,
+                article.url,
+                article.author_handle,
+                article.author_name,
+                article.author_id,
+                article.title,
+                article.raw_text,
+                article.normalized_text,
+                article.published_at,
+                Jsonb(article.raw_payload),
+                Jsonb(article.metadata),
+                article.content_hash,
+                run_id,
+                existing["id"],
+            ),
+        )
+    return int(existing["id"]), action
+
+
 def upsert_newsletter_document(
     conn: Connection,
     *,
@@ -612,6 +789,30 @@ def upsert_newsletter_document(
 
 def upsert_chunk(conn: Connection, *, document_id: int, text: str) -> int:
     with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, text
+            FROM document_chunks
+            WHERE document_id = %s AND chunk_index = 0
+            """,
+            (document_id,),
+        )
+        existing = cur.fetchone()
+        if existing is not None and existing["text"] != text:
+            cur.execute(
+                "DELETE FROM chunk_translations WHERE chunk_id = %s",
+                (existing["id"],),
+            )
+            cur.execute(
+                """
+                UPDATE document_chunks
+                SET embedding = NULL,
+                    embedding_model = NULL,
+                    metadata = metadata - 'language'
+                WHERE id = %s
+                """,
+                (existing["id"],),
+            )
         cur.execute(
             """
             INSERT INTO document_chunks (document_id, chunk_index, text, token_count)
@@ -784,6 +985,497 @@ def embed_missing_chunks(
         total_tokens=total_tokens,
         model=model,
         dimensions=dimensions,
+    )
+
+
+def language_metadata(text: str) -> Dict[str, Any]:
+    detection = detect_language(text)
+    return {"language": detection.to_metadata()}
+
+
+def rows_needing_document_language(
+    conn: Connection,
+    *,
+    detector_version: str,
+    limit: int,
+    force: bool,
+) -> List[Dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, normalized_text
+            FROM documents
+            WHERE %s OR metadata #>> '{language,detector_version}' IS DISTINCT FROM %s
+            ORDER BY id
+            LIMIT %s
+            """,
+            (force, detector_version, limit),
+        )
+        return [dict(row) for row in cur.fetchall()]
+
+
+def rows_needing_chunk_language(
+    conn: Connection,
+    *,
+    detector_version: str,
+    limit: int,
+    force: bool,
+) -> List[Dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, text
+            FROM document_chunks
+            WHERE %s OR metadata #>> '{language,detector_version}' IS DISTINCT FROM %s
+            ORDER BY id
+            LIMIT %s
+            """,
+            (force, detector_version, limit),
+        )
+        return [dict(row) for row in cur.fetchall()]
+
+
+def detect_missing_languages(
+    conn: Connection,
+    *,
+    limit: int = 10000,
+    force: bool = False,
+    detector_version: str = DETECTOR_VERSION,
+) -> LanguageDetectionResult:
+    if limit <= 0:
+        raise ValueError("limit must be positive.")
+
+    documents = rows_needing_document_language(
+        conn,
+        detector_version=detector_version,
+        limit=limit,
+        force=force,
+    )
+    chunks = rows_needing_chunk_language(
+        conn,
+        detector_version=detector_version,
+        limit=limit,
+        force=force,
+    )
+    languages: Dict[str, int] = {}
+    with conn.cursor() as cur:
+        for row in documents:
+            metadata = language_metadata(row["normalized_text"] or "")
+            bucket = metadata["language"]["bucket"]
+            languages[bucket] = languages.get(bucket, 0) + 1
+            cur.execute(
+                """
+                UPDATE documents
+                SET metadata = metadata || %s,
+                    updated_at = now()
+                WHERE id = %s
+                """,
+                (Jsonb(metadata), row["id"]),
+            )
+        for row in chunks:
+            metadata = language_metadata(row["text"] or "")
+            bucket = metadata["language"]["bucket"]
+            languages[bucket] = languages.get(bucket, 0) + 1
+            cur.execute(
+                """
+                UPDATE document_chunks
+                SET metadata = metadata || %s,
+                    updated_at = now()
+                WHERE id = %s
+                """,
+                (Jsonb(metadata), row["id"]),
+            )
+    conn.commit()
+    return LanguageDetectionResult(
+        documents_seen=len(documents),
+        documents_updated=len(documents),
+        chunks_seen=len(chunks),
+        chunks_updated=len(chunks),
+        detector_version=detector_version,
+        languages=languages,
+    )
+
+
+def chunk_language_from_row(row: Dict[str, Any]) -> str:
+    chunk_metadata = row.get("chunk_metadata") or {}
+    document_metadata = row.get("document_metadata") or {}
+    chunk_language = chunk_metadata.get("language") or {}
+    document_language = document_metadata.get("language") or {}
+    return str(chunk_language.get("bucket") or document_language.get("bucket") or "unknown")
+
+
+def translation_exists_for_hash(
+    conn: Connection,
+    *,
+    chunk_id: int,
+    source_text_hash: str,
+    target_language: str,
+    provider_name: str,
+    model: str,
+    prompt_version: str,
+) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT 1
+            FROM chunk_translations
+            WHERE chunk_id = %s
+              AND source_text_hash = %s
+              AND target_language = %s
+              AND provider = %s
+              AND model = %s
+              AND prompt_version = %s
+            LIMIT 1
+            """,
+            (chunk_id, source_text_hash, target_language, provider_name, model, prompt_version),
+        )
+        return cur.fetchone() is not None
+
+
+def translation_candidate_rows(
+    conn: Connection,
+    *,
+    target_language: str,
+    model: str,
+    prompt_version: str,
+    limit: int,
+    include_noise: bool,
+    force: bool,
+    document_type: Optional[str],
+    languages: Iterable[str],
+    provider_name: str = "openai",
+) -> List[Dict[str, Any]]:
+    language_values = list(languages)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT c.id AS chunk_id,
+                   c.text,
+                   c.metadata AS chunk_metadata,
+                   d.id AS document_id,
+                   d.document_type,
+                   d.source_document_id,
+                   d.metadata AS document_metadata,
+                   cq.quality_label
+            FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            LEFT JOIN document_current_quality cq ON cq.document_id = d.id
+            WHERE (%s::text IS NULL OR d.document_type = %s)
+              AND (%s OR coalesce(cq.quality_label, '') <> 'noise')
+              AND coalesce(
+                    c.metadata #>> '{language,bucket}',
+                    d.metadata #>> '{language,bucket}',
+                    'unknown'
+                  ) = ANY(%s)
+            ORDER BY c.id
+            LIMIT %s
+            """,
+            (
+                document_type,
+                document_type,
+                include_noise,
+                language_values,
+                max(limit * 5, limit),
+            ),
+        )
+        rows = [dict(row) for row in cur.fetchall()]
+
+    candidates: List[Dict[str, Any]] = []
+    for row in rows:
+        row["source_language"] = chunk_language_from_row(row)
+        row["source_text_hash"] = stable_text_hash(row["text"] or "")
+        if not force and translation_exists_for_hash(
+            conn,
+            chunk_id=int(row["chunk_id"]),
+            source_text_hash=row["source_text_hash"],
+            target_language=target_language,
+            provider_name=provider_name,
+            model=model,
+            prompt_version=prompt_version,
+        ):
+            continue
+        candidates.append(row)
+        if len(candidates) >= limit:
+            break
+    return candidates
+
+
+def upsert_chunk_translation(
+    conn: Connection,
+    *,
+    chunk_id: int,
+    source_text_hash: str,
+    source_language: str,
+    target_language: str,
+    translated_text: str,
+    provider_name: str,
+    model: str,
+    prompt_version: str,
+    confidence: float,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> int:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO chunk_translations (
+              chunk_id, source_text_hash, source_language, target_language,
+              translated_text, provider, model, prompt_version, confidence, metadata
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (
+              chunk_id, source_text_hash, target_language, provider, model, prompt_version
+            ) DO UPDATE
+            SET source_language = EXCLUDED.source_language,
+                translated_text = EXCLUDED.translated_text,
+                confidence = EXCLUDED.confidence,
+                metadata = EXCLUDED.metadata,
+                updated_at = now()
+            RETURNING id
+            """,
+            (
+                chunk_id,
+                source_text_hash,
+                source_language,
+                target_language,
+                translated_text,
+                provider_name,
+                model,
+                prompt_version,
+                confidence,
+                Jsonb(metadata or {}),
+            ),
+        )
+        row = cur.fetchone()
+    return int(row["id"])
+
+
+def translate_missing_chunks(
+    conn: Connection,
+    *,
+    provider: Optional[TranslationProvider],
+    target_language: str = "en",
+    model: str,
+    prompt_version: str = DEFAULT_TRANSLATION_PROMPT_VERSION,
+    limit: int = 500,
+    batch_size: int = 20,
+    include_noise: bool = False,
+    force: bool = False,
+    document_type: Optional[str] = "tweet",
+    languages: Iterable[str] = TRANSLATABLE_LANGUAGE_BUCKETS,
+    dry_run: bool = False,
+) -> TranslationRunResult:
+    if limit <= 0:
+        raise ValueError("limit must be positive.")
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
+    if provider is None and not dry_run:
+        raise ValueError("provider is required unless dry_run is true.")
+
+    candidates = translation_candidate_rows(
+        conn,
+        target_language=target_language,
+        model=model,
+        prompt_version=prompt_version,
+        limit=limit,
+        include_noise=include_noise,
+        force=force,
+        document_type=document_type,
+        languages=languages,
+    )
+    if dry_run:
+        return TranslationRunResult(
+            chunks_seen=len(candidates),
+            chunks_translated=0,
+            batches=0,
+            input_tokens=0,
+            output_tokens=0,
+            total_tokens=0,
+            model=model,
+            target_language=target_language,
+            prompt_version=prompt_version,
+            dry_run=True,
+        )
+
+    chunks_translated = 0
+    batches = 0
+    input_tokens = 0
+    output_tokens = 0
+    total_tokens = 0
+    for offset in range(0, len(candidates), batch_size):
+        batch_rows = candidates[offset : offset + batch_size]
+        inputs = [
+            TranslationInput(
+                id=str(row["chunk_id"]),
+                text=row["text"],
+                source_language=row["source_language"],
+            )
+            for row in batch_rows
+        ]
+        batch = provider.translate_texts(
+            inputs,
+            target_language=target_language,
+            model=model,
+            prompt_version=prompt_version,
+        )
+        rows_by_id = {str(row["chunk_id"]): row for row in batch_rows}
+        output_ids = {output.id for output in batch.translations}
+        if output_ids != set(rows_by_id):
+            raise RuntimeError("Translation provider returned an unexpected chunk id set.")
+        for output in batch.translations:
+            row = rows_by_id[output.id]
+            upsert_chunk_translation(
+                conn,
+                chunk_id=int(row["chunk_id"]),
+                source_text_hash=row["source_text_hash"],
+                source_language=row["source_language"],
+                target_language=target_language,
+                translated_text=output.translated_text,
+                provider_name="openai",
+                model=model,
+                prompt_version=prompt_version,
+                confidence=output.confidence,
+                metadata={
+                    "document_id": int(row["document_id"]),
+                    "source_document_id": row["source_document_id"],
+                    "quality_label": row.get("quality_label"),
+                    "notes": output.notes,
+                },
+            )
+            chunks_translated += 1
+        conn.commit()
+        batches += 1
+        input_tokens += batch.usage.input_tokens
+        output_tokens += batch.usage.output_tokens
+        total_tokens += batch.usage.total_tokens
+
+    return TranslationRunResult(
+        chunks_seen=len(candidates),
+        chunks_translated=chunks_translated,
+        batches=batches,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
+        model=model,
+        target_language=target_language,
+        prompt_version=prompt_version,
+    )
+
+
+def translations_needing_embeddings(
+    conn: Connection,
+    *,
+    target_language: str,
+    embedding_model: str,
+    limit: int,
+) -> List[Dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT ct.id, ct.translated_text
+            FROM chunk_translations ct
+            LEFT JOIN chunk_translation_embeddings cte
+              ON cte.translation_id = ct.id
+             AND cte.embedding_model = %s
+            WHERE ct.target_language = %s
+              AND ct.translated_text <> ''
+              AND cte.id IS NULL
+            ORDER BY ct.id
+            LIMIT %s
+            """,
+            (embedding_model, target_language, limit),
+        )
+        return [dict(row) for row in cur.fetchall()]
+
+
+def upsert_translation_embedding(
+    conn: Connection,
+    *,
+    translation_id: int,
+    embedding: List[float],
+    model: str,
+) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO chunk_translation_embeddings (
+              translation_id, embedding, embedding_model
+            )
+            VALUES (%s, %s::vector, %s)
+            ON CONFLICT (translation_id, embedding_model) DO UPDATE
+            SET embedding = EXCLUDED.embedding,
+                updated_at = now()
+            """,
+            (translation_id, embedding_to_pgvector(embedding), model),
+        )
+
+
+def embed_missing_translations(
+    conn: Connection,
+    *,
+    provider: EmbeddingProvider,
+    target_language: str,
+    model: str,
+    dimensions: int,
+    batch_size: int,
+    limit: int,
+) -> TranslationEmbeddingResult:
+    if dimensions != 1536:
+        raise ValueError("Current schema stores vector(1536); use 1536 dimensions.")
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
+    if limit <= 0:
+        raise ValueError("limit must be positive.")
+
+    translations_seen = 0
+    translations_embedded = 0
+    batches = 0
+    prompt_tokens = 0
+    total_tokens = 0
+    remaining = limit
+
+    while remaining > 0:
+        current_limit = min(batch_size, remaining)
+        translations = translations_needing_embeddings(
+            conn,
+            target_language=target_language,
+            embedding_model=model,
+            limit=current_limit,
+        )
+        if not translations:
+            break
+        texts = [translation["translated_text"] for translation in translations]
+        batch = provider.embed_texts(texts, model=model, dimensions=dimensions)
+        if len(batch.embeddings) != len(translations):
+            raise RuntimeError("Embedding provider returned an unexpected vector count.")
+        for translation, embedding in zip(translations, batch.embeddings):
+            if len(embedding) != dimensions:
+                raise RuntimeError(
+                    f"Embedding dimension mismatch: expected {dimensions}, got {len(embedding)}."
+                )
+            upsert_translation_embedding(
+                conn,
+                translation_id=int(translation["id"]),
+                embedding=embedding,
+                model=model,
+            )
+        conn.commit()
+        count = len(translations)
+        translations_seen += count
+        translations_embedded += count
+        batches += 1
+        prompt_tokens += batch.usage.prompt_tokens
+        total_tokens += batch.usage.total_tokens
+        remaining -= count
+
+    return TranslationEmbeddingResult(
+        translations_seen=translations_seen,
+        translations_embedded=translations_embedded,
+        batches=batches,
+        prompt_tokens=prompt_tokens,
+        total_tokens=total_tokens,
+        model=model,
+        dimensions=dimensions,
+        target_language=target_language,
     )
 
 
@@ -1013,11 +1705,17 @@ def replace_mentions(
 def ingest_tweet_file(conn: Connection, path: Path) -> IngestionResult:
     payload = load_json(path)
     tweets = parse_current_tweet_export(payload)
+    article_link_candidates = [
+        candidate.as_dict() for candidate in detect_tweet_article_link_candidates(tweets)
+    ]
     run_id = create_ingestion_run(
         conn,
         source_kind="current_tweet_export_v1",
         input_path=str(path),
-        metadata={"parser": "current_tweet_export_v1"},
+        metadata={
+            "parser": "current_tweet_export_v1",
+            "article_link_candidates": article_link_candidates,
+        },
     )
     inserted = 0
     updated = 0
@@ -1059,6 +1757,7 @@ def ingest_tweet_file(conn: Connection, path: Path) -> IngestionResult:
             metadata={
                 "mentions_created": mentions_created,
                 "entities_seen": len(entity_tickers),
+                "article_link_candidates": article_link_candidates,
             },
         )
         conn.commit()
@@ -1081,6 +1780,7 @@ def ingest_tweet_file(conn: Connection, path: Path) -> IngestionResult:
         documents_updated=updated,
         mentions_created=mentions_created,
         entities_seen=len(entity_tickers),
+        article_link_candidates=article_link_candidates,
     )
 
 
@@ -1112,6 +1812,77 @@ def ingest_markdown_file(conn: Connection, path: Path) -> IngestionResult:
         chunks = split_text_chunks(article.body_text)
         replace_document_chunks(conn, document_id=document_id, chunks=chunks)
         mentions = extract_cashtags(article.raw_text)
+        entity_tickers.update(mention.ticker for mention in mentions)
+        mentions_created += replace_mentions(
+            conn,
+            document_id=document_id,
+            chunk_id=None,
+            mentions=mentions,
+        )
+        complete_ingestion_run(
+            conn,
+            run_id=run_id,
+            status="completed",
+            documents_seen=1,
+            documents_inserted=inserted,
+            documents_updated=updated,
+            metadata={
+                "mentions_created": mentions_created,
+                "entities_seen": len(entity_tickers),
+                "chunks_created": len(chunks),
+            },
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        with conn:
+            complete_ingestion_run(
+                conn,
+                run_id=run_id,
+                status="failed",
+                documents_seen=1,
+                documents_inserted=inserted,
+                documents_updated=updated,
+            )
+        raise
+    return IngestionResult(
+        run_id=run_id,
+        documents_seen=1,
+        documents_inserted=inserted,
+        documents_updated=updated,
+        mentions_created=mentions_created,
+        entities_seen=len(entity_tickers),
+    )
+
+
+def ingest_x_article_markdown_file(conn: Connection, path: Path) -> IngestionResult:
+    article = parse_x_article_markdown_file(path)
+    run_id = create_ingestion_run(
+        conn,
+        source_kind="x_article_markdown_v1",
+        input_path=str(path),
+        metadata={"parser": "x_article_markdown_v1"},
+    )
+    inserted = 0
+    updated = 0
+    mentions_created = 0
+    entity_tickers = set()
+    try:
+        source_id = upsert_source_for_x_article(conn, article)
+        document_id, action = upsert_x_article_document(
+            conn,
+            article=article,
+            source_id=source_id,
+            run_id=run_id,
+        )
+        if action == "inserted":
+            inserted += 1
+        elif action == "updated":
+            updated += 1
+
+        chunks = split_text_chunks(article.body_text)
+        replace_document_chunks(conn, document_id=document_id, chunks=chunks)
+        mentions = extract_cashtags(article.body_text)
         entity_tickers.update(mention.ticker for mention in mentions)
         mentions_created += replace_mentions(
             conn,
@@ -1348,6 +2119,14 @@ def ingest_pdf_file(conn: Connection, path: Path) -> IngestionResult:
 def row_to_result(row: DictRow, *, reason: str, directness: str, matched: Optional[str]) -> Dict[str, Any]:
     values = dict(row)
     chunk_metadata = values.get("chunk_metadata") or {}
+    document_metadata = values.get("metadata") or values.get("document_metadata") or {}
+    chunk_language = chunk_metadata.get("language") or {}
+    document_language = document_metadata.get("language") or {}
+    detected_language = (
+        chunk_language.get("bucket")
+        or document_language.get("bucket")
+        or values.get("translation_source_language")
+    )
     matched_chunk_id = values.get("chunk_id")
     if matched_chunk_id is None:
         matched_chunk_id = values.get("matched_chunk_id")
@@ -1367,7 +2146,14 @@ def row_to_result(row: DictRow, *, reason: str, directness: str, matched: Option
         "reason_returned": reason,
         "directness": directness,
         "matched": matched,
+        "match_source": values.get("match_source") or "original_text",
     }
+    if detected_language:
+        result["detected_language"] = detected_language
+    if values.get("translated_text"):
+        result["translated_snippet"] = compact_snippet(values["translated_text"])
+        result["translation_language"] = values.get("translation_language")
+        result["translation_model"] = values.get("translation_model")
     if matched_chunk_id is not None:
         result["matched_chunk_id"] = int(matched_chunk_id)
     if matched_chunk_index is not None:
@@ -1428,10 +2214,26 @@ def fetch_chunks_for_documents(conn: Connection, document_ids: List[int]) -> Dic
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT id, document_id, chunk_index, text, metadata
-            FROM document_chunks
-            WHERE document_id = ANY(%s)
-            ORDER BY document_id, chunk_index
+            SELECT c.id,
+                   c.document_id,
+                   c.chunk_index,
+                   c.text,
+                   c.metadata,
+                   ct.translated_text,
+                   ct.target_language AS translation_language,
+                   ct.model AS translation_model,
+                   ct.source_language AS translation_source_language
+            FROM document_chunks c
+            LEFT JOIN LATERAL (
+              SELECT translated_text, target_language, model, source_language
+              FROM chunk_translations
+              WHERE chunk_id = c.id
+                AND target_language = 'en'
+              ORDER BY updated_at DESC, id DESC
+              LIMIT 1
+            ) ct ON TRUE
+            WHERE c.document_id = ANY(%s)
+            ORDER BY c.document_id, c.chunk_index
             """,
             (document_ids,),
         )
@@ -1445,6 +2247,11 @@ def fetch_chunks_for_documents(conn: Connection, document_ids: List[int]) -> Dic
             "snippet": compact_snippet(row["text"]),
             "metadata": row["metadata"] or {},
         }
+        if row.get("translated_text"):
+            chunk["translated_snippet"] = compact_snippet(row["translated_text"])
+            chunk["translation_language"] = row["translation_language"]
+            chunk["translation_model"] = row["translation_model"]
+            chunk["translation_source_language"] = row["translation_source_language"]
         metadata = row["metadata"] or {}
         if metadata.get("page_number"):
             chunk["location"] = f"page {metadata['page_number']}"
@@ -1496,14 +2303,44 @@ def search_documents_window(
                      c.metadata AS chunk_metadata,
                      c.chunk_index,
                      cc.chunk_count,
+                     ct.translated_text,
+                     ct.target_language AS translation_language,
+                     ct.model AS translation_model,
+                     ct.source_language AS translation_source_language,
                      cq.quality_label,
                      cq.quality_score,
                      cq.scorer_kind AS quality_scorer_kind,
                      cq.scorer_version AS quality_scorer_version,
-                     cq.reasons AS quality_reasons
+                     cq.reasons AS quality_reasons,
+                     CASE
+                       WHEN (
+                         to_tsvector(
+                           'english',
+                           concat_ws(' ', coalesce(d.title, ''), coalesce(c.text, d.normalized_text, ''))
+                         )
+                           @@ plainto_tsquery('english', %s)
+                         OR coalesce(c.text, d.normalized_text, '') ILIKE %s
+                         OR coalesce(d.title, '') ILIKE %s
+                         OR d.normalized_text ILIKE %s
+                       ) THEN 'original_text'
+                       WHEN (
+                         to_tsvector('english', coalesce(ct.translated_text, ''))
+                           @@ plainto_tsquery('english', %s)
+                         OR coalesce(ct.translated_text, '') ILIKE %s
+                       ) THEN 'translation_text'
+                       ELSE 'original_text'
+                     END AS match_source
               FROM documents d
               JOIN sources s ON s.id = d.source_id
               LEFT JOIN document_chunks c ON c.document_id = d.id
+              LEFT JOIN LATERAL (
+                SELECT translated_text, target_language, model, source_language
+                FROM chunk_translations
+                WHERE chunk_id = c.id
+                  AND target_language = 'en'
+                ORDER BY updated_at DESC, id DESC
+                LIMIT 1
+              ) ct ON TRUE
               LEFT JOIN (
                 SELECT document_id, count(*) AS chunk_count
                 FROM document_chunks
@@ -1519,12 +2356,19 @@ def search_documents_window(
                   OR coalesce(c.text, d.normalized_text, '') ILIKE %s
                   OR coalesce(d.title, '') ILIKE %s
                   OR d.normalized_text ILIKE %s
+                  OR to_tsvector('english', coalesce(ct.translated_text, ''))
+                    @@ plainto_tsquery('english', %s)
+                  OR coalesce(ct.translated_text, '') ILIKE %s
                 )
                 AND (%s::timestamptz IS NULL OR d.posted_at >= %s)
                 AND (%s::timestamptz IS NULL OR d.posted_at <= %s)
                 AND (%s OR coalesce(cq.quality_label, '') <> 'noise')
               ORDER BY d.id,
-                       CASE WHEN coalesce(c.text, '') ILIKE %s THEN 0 ELSE 1 END,
+                       CASE
+                         WHEN coalesce(c.text, '') ILIKE %s THEN 0
+                         WHEN coalesce(ct.translated_text, '') ILIKE %s THEN 1
+                         ELSE 2
+                       END,
                        c.chunk_index NULLS LAST
             )
             SELECT *
@@ -1544,11 +2388,20 @@ def search_documents_window(
                 pattern,
                 pattern,
                 pattern,
+                query,
+                pattern,
+                query,
+                pattern,
+                pattern,
+                pattern,
+                query,
+                pattern,
                 since,
                 since,
                 until,
                 until,
                 include_noise,
+                pattern,
                 pattern,
                 limit,
             ),
@@ -1571,6 +2424,7 @@ def semantic_search_documents(
     *,
     query_vector: List[float],
     limit: int = 10,
+    embedding_model: Optional[str] = None,
     since: Optional[datetime] = None,
     until: Optional[datetime] = None,
     include_noise: bool = True,
@@ -1581,29 +2435,77 @@ def semantic_search_documents(
     with conn.cursor() as cur:
         cur.execute(
             """
-            WITH ranked_chunks AS (
+            WITH candidate_chunks AS (
               SELECT d.*, s.name AS source_name,
                      c.id AS chunk_id,
                      c.text AS matched_text,
                      c.metadata AS chunk_metadata,
                      c.chunk_index,
                      cc.chunk_count,
+                     ct.translated_text,
+                     ct.target_language AS translation_language,
+                     ct.model AS translation_model,
+                     ct.source_language AS translation_source_language,
                      cq.quality_label,
                      cq.quality_score,
                      cq.scorer_kind AS quality_scorer_kind,
                      cq.scorer_version AS quality_scorer_version,
                      cq.reasons AS quality_reasons,
                      c.embedding <=> %s::vector AS vector_distance,
+                     'original_embedding' AS match_source,
                      CASE cq.quality_label
                        WHEN 'noise' THEN 0.250
                        WHEN 'low_signal' THEN 0.050
                        ELSE 0.000
-                     END AS quality_distance_penalty,
-                     row_number() OVER (
-                       PARTITION BY d.id
-                       ORDER BY c.embedding <=> %s::vector
-                     ) AS document_rank
+                     END AS quality_distance_penalty
               FROM document_chunks c
+              JOIN documents d ON d.id = c.document_id
+              JOIN sources s ON s.id = d.source_id
+              LEFT JOIN LATERAL (
+                SELECT translated_text, target_language, model, source_language
+                FROM chunk_translations
+                WHERE chunk_id = c.id
+                  AND target_language = 'en'
+                ORDER BY updated_at DESC, id DESC
+                LIMIT 1
+              ) ct ON TRUE
+              JOIN (
+                SELECT document_id, count(*) AS chunk_count
+                FROM document_chunks
+                GROUP BY document_id
+              ) cc ON cc.document_id = d.id
+              LEFT JOIN document_current_quality cq ON cq.document_id = d.id
+              WHERE c.embedding IS NOT NULL
+                AND (%s::text IS NULL OR c.embedding_model = %s)
+                AND (%s::timestamptz IS NULL OR d.posted_at >= %s)
+                AND (%s::timestamptz IS NULL OR d.posted_at <= %s)
+                AND (%s OR coalesce(cq.quality_label, '') <> 'noise')
+              UNION ALL
+              SELECT d.*, s.name AS source_name,
+                     c.id AS chunk_id,
+                     c.text AS matched_text,
+                     c.metadata AS chunk_metadata,
+                     c.chunk_index,
+                     cc.chunk_count,
+                     ct.translated_text,
+                     ct.target_language AS translation_language,
+                     ct.model AS translation_model,
+                     ct.source_language AS translation_source_language,
+                     cq.quality_label,
+                     cq.quality_score,
+                     cq.scorer_kind AS quality_scorer_kind,
+                     cq.scorer_version AS quality_scorer_version,
+                     cq.reasons AS quality_reasons,
+                     cte.embedding <=> %s::vector AS vector_distance,
+                     'translation_embedding' AS match_source,
+                     CASE cq.quality_label
+                       WHEN 'noise' THEN 0.250
+                       WHEN 'low_signal' THEN 0.050
+                       ELSE 0.000
+                     END AS quality_distance_penalty
+              FROM chunk_translation_embeddings cte
+              JOIN chunk_translations ct ON ct.id = cte.translation_id
+              JOIN document_chunks c ON c.id = ct.chunk_id
               JOIN documents d ON d.id = c.document_id
               JOIN sources s ON s.id = d.source_id
               JOIN (
@@ -1612,10 +2514,27 @@ def semantic_search_documents(
                 GROUP BY document_id
               ) cc ON cc.document_id = d.id
               LEFT JOIN document_current_quality cq ON cq.document_id = d.id
-              WHERE c.embedding IS NOT NULL
+              WHERE cte.embedding IS NOT NULL
+                AND ct.target_language = 'en'
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM chunk_translations newer
+                  WHERE newer.chunk_id = ct.chunk_id
+                    AND newer.target_language = ct.target_language
+                    AND (newer.updated_at, newer.id) > (ct.updated_at, ct.id)
+                )
+                AND (%s::text IS NULL OR cte.embedding_model = %s)
                 AND (%s::timestamptz IS NULL OR d.posted_at >= %s)
                 AND (%s::timestamptz IS NULL OR d.posted_at <= %s)
                 AND (%s OR coalesce(cq.quality_label, '') <> 'noise')
+            ),
+            ranked_chunks AS (
+              SELECT *,
+                     row_number() OVER (
+                       PARTITION BY id
+                       ORDER BY vector_distance ASC
+                     ) AS document_rank
+              FROM candidate_chunks
             )
             SELECT *
             FROM ranked_chunks
@@ -1626,7 +2545,25 @@ def semantic_search_documents(
               id DESC
             LIMIT %s
             """,
-            (vector, vector, since, since, until, until, include_noise, limit),
+            (
+                vector,
+                embedding_model,
+                embedding_model,
+                since,
+                since,
+                until,
+                until,
+                include_noise,
+                vector,
+                embedding_model,
+                embedding_model,
+                since,
+                since,
+                until,
+                until,
+                include_noise,
+                limit,
+            ),
         )
         rows = cur.fetchall()
     results = [
@@ -1672,6 +2609,11 @@ def merge_hybrid_results(
         item["directness"] = "text_and_semantic"
         if result.get("semantic_distance") is not None:
             item["semantic_distance"] = result["semantic_distance"]
+        if not item.get("translated_snippet") and result.get("translated_snippet"):
+            item["translated_snippet"] = result["translated_snippet"]
+            item["translation_language"] = result.get("translation_language")
+            item["translation_model"] = result.get("translation_model")
+            item["match_source"] = result.get("match_source") or item.get("match_source")
         if not item.get("location") and result.get("location"):
             item["location"] = result["location"]
             item["chunk_metadata"] = result.get("chunk_metadata")
@@ -1692,6 +2634,7 @@ def hybrid_search_documents(
     *,
     query_vector: List[float],
     limit: int = 10,
+    embedding_model: Optional[str] = None,
     since: Optional[datetime] = None,
     until: Optional[datetime] = None,
     include_noise: bool = True,
@@ -1711,6 +2654,7 @@ def hybrid_search_documents(
     semantic_results = semantic_search_documents(
         conn,
         query_vector=query_vector,
+        embedding_model=embedding_model,
         limit=limit * 2,
         since=since,
         until=until,
@@ -1803,15 +2747,28 @@ def ticker_documents(
                    c.metadata AS chunk_metadata,
                    c.chunk_index,
                    cc.chunk_count,
+                   ct.translated_text,
+                   ct.target_language AS translation_language,
+                   ct.model AS translation_model,
+                   ct.source_language AS translation_source_language,
                    cq.quality_label,
                    cq.quality_score,
                    cq.scorer_kind AS quality_scorer_kind,
                    cq.scorer_version AS quality_scorer_version,
-                   cq.reasons AS quality_reasons
+                   cq.reasons AS quality_reasons,
+                   'entity_mention' AS match_source
             FROM matched
             JOIN documents d ON d.id = matched.matched_document_id
             JOIN sources s ON s.id = d.source_id
             LEFT JOIN document_chunks c ON c.id = matched.chunk_id
+            LEFT JOIN LATERAL (
+              SELECT translated_text, target_language, model, source_language
+              FROM chunk_translations
+              WHERE chunk_id = c.id
+                AND target_language = 'en'
+              ORDER BY updated_at DESC, id DESC
+              LIMIT 1
+            ) ct ON TRUE
             LEFT JOIN (
               SELECT document_id, count(*) AS chunk_count
               FROM document_chunks

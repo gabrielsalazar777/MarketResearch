@@ -2,7 +2,7 @@
 
 Local research evidence memory for MarketResearch.
 
-It ingests tweets, Markdown articles, PDFs, and Gmail-downloaded newsletter emails into a local Postgres database with pgvector and Apache AGE so Gabe and AI agents can search prior evidence, ask about tickers/themes, traverse graph relationships, and keep research context across days.
+It ingests tweets, Markdown articles, exported X Articles, PDFs, and Gmail-downloaded newsletter emails into a local Postgres database with pgvector and Apache AGE so Gabe and AI agents can search prior evidence, ask about tickers/themes, traverse graph relationships, and keep research context across days.
 
 This is **not** a trading bot, alert engine, or execution system. It stores and retrieves research evidence.
 
@@ -36,7 +36,7 @@ git clone https://github.com/gabrielsalazar777/marketresearch.git
 Put source files here:
 
 - Tweets: `inbox/tweets/`
-- Markdown articles: `inbox/articles/`
+- Markdown articles and exported X Article JSON files: `inbox/articles/`
 - PDFs: `inbox/pdfs/`
 - Gmail-downloaded newsletter emails: `inbox/newsletters/`
 
@@ -44,6 +44,7 @@ Supported file types:
 
 - Tweet exports: `.json`
 - Markdown: `.md`, `.markdown`
+- Exported X Articles: `.json`
 - PDFs: `.pdf`
 - Newsletters: `.eml`
 
@@ -321,9 +322,10 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 - Local Postgres + pgvector + Apache AGE through Docker Compose.
 - SQL migrations.
 - Python CLI named `research-memory`.
-- Inbox ingestion for tweets, Markdown, PDFs, and `.eml` newsletters.
+- Inbox ingestion for tweets, Markdown articles, exported X Articles, PDFs, and `.eml` newsletters.
 - Parser for the current tweet export JSON shape.
 - Parser for loose Markdown articles with optional simple frontmatter.
+- Parser for exported X Article JSON files that writes cleaned processed Markdown and ingests them as `x_article` documents.
 - Parser for text-first PDFs with page-aware chunks.
 - Parser for Gmail-downloaded `.eml` newsletters and processed newsletter Markdown.
 - Read-only Gmail newsletter sync into `inbox/newsletters/`.

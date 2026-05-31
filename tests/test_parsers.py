@@ -5,6 +5,7 @@ from pypdf import PdfWriter
 
 from research_memory.parsers import (
     clean_newsletter_plain_text,
+    detect_tweet_article_link_candidates,
     infer_pdf_source_name,
     parse_current_tweet_export,
     parse_filename_timestamp,
@@ -17,6 +18,9 @@ from research_memory.parsers import (
     parse_pdf_timestamp,
     parse_tweet_timestamp,
     parse_visible_source_timestamp,
+    parse_x_article_export_payload,
+    parse_x_article_markdown_file,
+    render_x_article_markdown,
     write_newsletter_markdown_file,
 )
 
@@ -55,6 +59,160 @@ def test_parse_current_tweet_export_preserves_raw_payload_and_metadata():
     assert tweet.metadata["quoted_status"] == "2050548304165957710"
     assert tweet.metadata["engagement"]["favorite_count"] == 22
     assert tweet.content_hash
+
+
+def test_detect_tweet_article_link_candidates_finds_literal_and_hidden_x_article_url():
+    tweets = parse_current_tweet_export(
+        [
+            {
+                "id": "1",
+                "created_at": "2026-05-18 09:20:04 -04:00",
+                "full_text": "Good article on $AMD supply chains.",
+                "screen_name": "source_a",
+                "url": "https://twitter.com/source_a/status/1",
+            },
+            {
+                "id": "2",
+                "created_at": "2026-05-18 10:20:04 -04:00",
+                "full_text": "https://t.co/abc",
+                "screen_name": "source_b",
+                "url": "https://twitter.com/source_b/status/2",
+                "metadata": {
+                    "legacy": {
+                        "entities": {
+                            "urls": [
+                                {
+                                    "expanded_url": "http://x.com/i/article/2056688641448321024",
+                                    "url": "https://t.co/abc",
+                                }
+                            ]
+                        }
+                    }
+                },
+            },
+            {
+                "id": "3",
+                "full_text": "Ordinary market note",
+                "screen_name": "source_c",
+            },
+        ]
+    )
+
+    candidates = detect_tweet_article_link_candidates(tweets)
+
+    assert len(candidates) == 2
+    assert candidates[0].tweet_id == "1"
+    assert candidates[0].article_url is None
+    assert candidates[0].reasons == ["article_word"]
+    assert candidates[1].tweet_id == "2"
+    assert candidates[1].article_url == "https://x.com/i/article/2056688641448321024"
+    assert candidates[1].reasons == ["x_article_url"]
+
+
+def sample_x_article_payload():
+    return [
+        {
+            "id": "2056691097594925522",
+            "created_at": "2026-05-19 06:59:03 -04:00",
+            "full_text": "https://t.co/IJPmDDBHcq",
+            "screen_name": "aleabitoreddit",
+            "name": "Alea",
+            "user_id": "1940360837547565056",
+            "url": "https://twitter.com/aleabitoreddit/status/2056691097594925522",
+            "metadata": {
+                "article": {
+                    "article_results": {
+                        "result": {
+                            "rest_id": "2056688641448321024",
+                            "title": "SIVE - The CPO Laser Chokepoint for Hyperscalers",
+                            "preview_text": "Sivers Photonics is important among $LITE and $COHR.",
+                            "summary_text": "- Sivers remains a critical CW laser chokepoint.",
+                            "metadata": {"first_published_at_secs": 1779188343},
+                            "content_state": {
+                                "blocks": [
+                                    {"text": " ", "data": {}},
+                                    {
+                                        "text": "Sivers Photonics maps to $LITE and $COHR.\n\nNo AI rewrite.",
+                                        "data": {
+                                            "cashtags": [{"text": "LITE"}, {"text": "COHR"}]
+                                        },
+                                    },
+                                    {
+                                        "text": "Second block preserves → arrows and numbers 2027.",
+                                        "data": {
+                                            "urls": [
+                                                {
+                                                    "expanded_url": "https://example.com/source",
+                                                }
+                                            ]
+                                        },
+                                    },
+                                ]
+                            },
+                            "cover_media": {
+                                "media_info": {
+                                    "original_img_url": "https://pbs.twimg.com/media/cover.jpg"
+                                }
+                            },
+                            "media_entities": [
+                                {
+                                    "media_info": {
+                                        "original_img_url": "https://pbs.twimg.com/media/body.jpg"
+                                    }
+                                }
+                            ],
+                        }
+                    }
+                },
+                "legacy": {
+                    "entities": {
+                        "urls": [
+                            {
+                                "expanded_url": "http://x.com/i/article/2056688641448321024",
+                                "url": "https://t.co/IJPmDDBHcq",
+                            }
+                        ]
+                    }
+                },
+            },
+        }
+    ]
+
+
+def test_parse_x_article_export_payload_cleans_blocks_and_extracts_metadata():
+    article = parse_x_article_export_payload(sample_x_article_payload(), filename="sample.json")
+
+    assert article.title == "SIVE - The CPO Laser Chokepoint for Hyperscalers"
+    assert article.source_document_id == "https://x.com/i/article/2056688641448321024"
+    assert article.url == "https://x.com/i/article/2056688641448321024"
+    assert article.author_handle == "aleabitoreddit"
+    assert article.parent_tweet_id == "2056691097594925522"
+    assert article.published_at is not None
+    assert article.metadata["timestamp"]["source"] == "x_article:first_published_at_secs"
+    assert len(article.blocks) == 2
+    assert "No AI rewrite." in article.body_text
+    assert "→ arrows and numbers 2027" in article.body_text
+    assert article.metadata["cashtags"] == ["LITE", "COHR"]
+    assert "https://example.com/source" in article.metadata["visible_urls"]
+    assert article.metadata["media_urls"] == [
+        "https://pbs.twimg.com/media/cover.jpg",
+        "https://pbs.twimg.com/media/body.jpg",
+    ]
+
+
+def test_x_article_markdown_round_trips_as_distinct_marked_artifact(tmp_path):
+    article = parse_x_article_export_payload(sample_x_article_payload(), filename="sample.json")
+    markdown = render_x_article_markdown(article, original_filename="sample.json")
+    path = tmp_path / "x-article.md"
+    path.write_text(markdown, encoding="utf-8")
+
+    parsed = parse_x_article_markdown_file(path)
+
+    assert 'research_memory_type: "x_article_export"' in markdown
+    assert parsed.source_document_id == article.source_document_id
+    assert parsed.title == article.title
+    assert parsed.body_text == article.body_text
+    assert parsed.metadata["parent_tweet_url"] == article.parent_tweet_url
 
 
 def test_parse_markdown_article_file_uses_frontmatter_when_available(tmp_path):
