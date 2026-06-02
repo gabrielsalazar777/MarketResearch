@@ -2,6 +2,8 @@ import json
 from argparse import Namespace
 from contextlib import nullcontext
 
+from psycopg.errors import UndefinedTable
+
 import research_memory.cli as cli
 from research_memory.inbox import InboxFileResult, InboxIngestionResult
 from research_memory.store import IngestionResult
@@ -106,3 +108,39 @@ def test_cmd_article_candidates_from_log_prints_bottom_section(tmp_path, capsys)
     output = capsys.readouterr().out
     assert "X Article links to review:" in output
     assert "https://x.com/i/article/article-1" in output
+
+
+def test_query_command_blocks_when_migrations_are_pending(monkeypatch, capsys):
+    called = False
+
+    def fake_search(_args):
+        nonlocal called
+        called = True
+        return 0
+
+    def fake_guard():
+        raise cli.PendingMigrationsError(["007_chunk_translations.sql"])
+
+    monkeypatch.setattr(cli, "cmd_search", fake_search)
+    monkeypatch.setattr(cli, "ensure_query_schema_current", fake_guard)
+
+    assert cli.main(["search", "AI optical"]) == 1
+
+    assert called is False
+    output = capsys.readouterr()
+    assert "research-memory migrate" in output.err
+    assert "007_chunk_translations.sql" in output.err
+
+
+def test_query_command_prints_migration_hint_on_undefined_table(monkeypatch, capsys):
+    def fake_ticker(_args):
+        raise UndefinedTable("relation chunk_translations does not exist")
+
+    monkeypatch.setattr(cli, "cmd_ticker", fake_ticker)
+    monkeypatch.setattr(cli, "ensure_query_schema_current", lambda: None)
+
+    assert cli.main(["ticker", "COHR"]) == 1
+
+    output = capsys.readouterr()
+    assert "research-memory migrate" in output.err
+    assert "chunk_translations" in output.err

@@ -10,6 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from psycopg.errors import UndefinedTable
+
 from .cleaning import clean_tweet_records, load_json, write_json
 from .config import (
     embedding_batch_size,
@@ -37,7 +39,7 @@ from .graph import (
     theme_members,
 )
 from .inbox import ensure_inbox_dirs, ingest_inbox
-from .migrations import apply_migrations
+from .migrations import apply_migrations, migration_files
 from .parsers import is_x_article_markdown_file
 from .quality import DEFAULT_SCORER_VERSION
 from .shared_sync import result_to_dict, sync_shared_processed_evidence
@@ -63,6 +65,58 @@ from .store import (
     translate_missing_chunks,
 )
 from .translation import DEFAULT_TRANSLATION_PROMPT_VERSION, OpenAITranslationClient
+
+
+QUERY_SCHEMA_COMMANDS = {
+    "hybrid-search",
+    "search",
+    "source",
+    "theme",
+    "ticker",
+}
+
+
+class PendingMigrationsError(RuntimeError):
+    def __init__(self, pending: List[str]):
+        self.pending = pending
+        super().__init__(", ".join(pending))
+
+
+def pending_schema_migrations() -> List[str]:
+    expected = [path.name for path in migration_files()]
+    if not expected:
+        return []
+
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('public.schema_migrations') AS table_name")
+            row = cur.fetchone() or {}
+            if not row.get("table_name"):
+                return expected
+
+            cur.execute("SELECT version FROM schema_migrations")
+            applied = {item["version"] for item in cur.fetchall()}
+
+    return [version for version in expected if version not in applied]
+
+
+def ensure_query_schema_current() -> None:
+    pending = pending_schema_migrations()
+    if pending:
+        raise PendingMigrationsError(pending)
+
+
+def query_schema_hint(pending: Optional[List[str]] = None) -> str:
+    lines = [
+        "Database schema is behind the current research-memory code.",
+        "Run `research-memory migrate` from the research-memory directory, then retry.",
+    ]
+    if pending:
+        preview = ", ".join(pending[:5])
+        if len(pending) > 5:
+            preview = f"{preview}, ... (+{len(pending) - 5} more)"
+        lines.append(f"Pending migrations: {preview}")
+    return "\n".join(lines)
 
 
 def print_json(payload: Any) -> None:
@@ -1383,7 +1437,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.command in QUERY_SCHEMA_COMMANDS:
+            ensure_query_schema_current()
         return int(args.func(args))
+    except PendingMigrationsError as exc:
+        print(query_schema_hint(exc.pending), file=sys.stderr)
+        return 1
+    except UndefinedTable as exc:
+        print(query_schema_hint(), file=sys.stderr)
+        print(f"Original database error: {exc}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr)
         return 130
