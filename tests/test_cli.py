@@ -1,3 +1,4 @@
+import io
 import json
 from argparse import Namespace
 from contextlib import nullcontext
@@ -144,3 +145,29 @@ def test_query_command_prints_migration_hint_on_undefined_table(monkeypatch, cap
     output = capsys.readouterr()
     assert "research-memory migrate" in output.err
     assert "chunk_translations" in output.err
+
+
+def test_configure_standard_streams_allows_utf8_query_output(monkeypatch):
+    stdout_buffer = io.BytesIO()
+    stderr_buffer = io.BytesIO()
+    stdout = io.TextIOWrapper(stdout_buffer, encoding="cp1252", errors="strict")
+    stderr = io.TextIOWrapper(stderr_buffer, encoding="cp1252", errors="strict")
+
+    monkeypatch.setattr(cli.sys, "stdout", stdout)
+    monkeypatch.setattr(cli.sys, "stderr", stderr)
+
+    cli.configure_standard_streams()
+    cli.print_results(
+        [
+            {
+                "source": "tweet",
+                "posted_at": "2026-06-02T12:00:00+00:00",
+                "reason_returned": "ticker_mention",
+                "directness": "direct_ticker",
+                "snippet": "MRVL 雪",
+            }
+        ]
+    )
+
+    stdout.flush()
+    assert "MRVL 雪" in stdout_buffer.getvalue().decode("utf-8")
