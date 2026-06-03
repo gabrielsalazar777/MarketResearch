@@ -163,6 +163,40 @@ The sync command:
 
 Local sync state is stored in `data/shared-sync-state.json` and is intentionally not committed.
 
+### Shared Theme Sync
+
+Gabe can also share approved/proposed research themes through `shared/themes/theme-pack.json`.
+
+To pull the latest shared theme pack from git, preview the exact DB delta, approve import, and refresh the graph projection:
+
+macOS:
+
+```bash
+open theme-import.command
+```
+
+Windows:
+
+```powershell
+.\theme-import.cmd
+```
+
+To preview local theme changes, approve export into the shared pack, then optionally commit and push that pack:
+
+macOS:
+
+```bash
+open theme-export.command
+```
+
+Windows:
+
+```powershell
+.\theme-export.cmd
+```
+
+Theme import/export is review-first. The CLI prints added/updated themes, memberships, and conflicts before applying anything. Export commits only `shared/themes/theme-pack.json`, and only after the final push prompt is approved.
+
 ## Quick Queries
 
 Run these from `` after ingestion.
@@ -527,6 +561,10 @@ Start here before changing code:
 - One-click Windows Gmail+inbox script: `ingest-with-gmail.cmd`
 - One-click macOS shared-evidence sync script: `sync-shared-evidence.command`
 - One-click Windows shared-evidence sync script: `sync-shared-evidence.cmd`
+- One-click macOS shared-theme import script: `theme-import.command`
+- One-click Windows shared-theme import script: `theme-import.cmd`
+- One-click macOS shared-theme export script: `theme-export.command`
+- One-click Windows shared-theme export script: `theme-export.cmd`
 - Docker service: `docker-compose.yml`
 - Custom DB image build: `docker/Dockerfile.db`
 - Planning docs: `agents/`
