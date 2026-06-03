@@ -2807,22 +2807,25 @@ def create_theme(
     aliases: Optional[List[str]] = None,
     status: str = "proposed",
     description: Optional[str] = None,
+    actor: Optional[str] = None,
 ) -> int:
-    if status not in {"proposed", "canonical", "parked"}:
-        raise ValueError("theme status must be proposed, canonical, or parked")
+    if status not in {"proposed", "canonical", "rejected", "parked"}:
+        raise ValueError("theme status must be proposed, canonical, rejected, or parked")
     aliases = aliases or []
     with conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO themes (name, status, description)
-            VALUES (%s, %s, %s)
+            INSERT INTO themes (name, status, description, created_by, updated_by)
+            VALUES (%s, %s, %s, %s, %s)
             ON CONFLICT (name) DO UPDATE
             SET status = EXCLUDED.status,
                 description = coalesce(EXCLUDED.description, themes.description),
+                created_by = coalesce(themes.created_by, EXCLUDED.created_by),
+                updated_by = coalesce(EXCLUDED.updated_by, themes.updated_by),
                 updated_at = now()
             RETURNING id
             """,
-            (name, status, description),
+            (name, status, description, actor, actor),
         )
         row = cur.fetchone()
         theme_id = int(row["id"])
@@ -2843,7 +2846,7 @@ def list_themes(conn: Connection) -> List[Dict[str, Any]]:
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT t.id, t.name, t.status, t.description,
+            SELECT t.id, t.name, t.status, t.description, t.created_by, t.updated_by,
                    array_remove(array_agg(ta.alias ORDER BY ta.alias), NULL) AS aliases
             FROM themes t
             LEFT JOIN theme_aliases ta ON ta.theme_id = t.id

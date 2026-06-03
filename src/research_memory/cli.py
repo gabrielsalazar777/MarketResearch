@@ -64,14 +64,30 @@ from .store import (
     ticker_documents,
     translate_missing_chunks,
 )
+from .theme_exchange import (
+    DEFAULT_THEME_PACK_PATH,
+    apply_theme_pack_delta,
+    diff_theme_packs,
+    format_theme_delta,
+    load_theme_pack,
+    merge_pack,
+    theme_pack_from_db,
+    write_theme_pack,
+)
 from .translation import DEFAULT_TRANSLATION_PROMPT_VERSION, OpenAITranslationClient
 
 
 QUERY_SCHEMA_COMMANDS = {
+    "create-theme",
     "hybrid-search",
+    "list-themes",
     "search",
     "source",
     "theme",
+    "theme-add-ticker",
+    "theme-export",
+    "theme-import",
+    "theme-members",
     "ticker",
 }
 
@@ -807,6 +823,7 @@ def cmd_create_theme(args: argparse.Namespace) -> int:
             aliases=args.alias,
             status=args.status,
             description=args.description,
+            actor=theme_actor(args),
         )
     print(f"Theme {theme_id}: {args.name} ({args.status})")
     return 0
@@ -921,6 +938,7 @@ def cmd_theme_add_ticker(args: argparse.Namespace) -> int:
             ticker=args.ticker,
             status=args.status,
             reason=args.reason,
+            actor=theme_actor(args),
         )
     print(
         "Theme membership "
@@ -940,6 +958,104 @@ def cmd_theme_members(args: argparse.Namespace) -> int:
             print(f"{ticker} [{member['status']}] {member.get('reason') or ''}".rstrip())
         if not members:
             print("No theme members.")
+    return 0
+
+
+def theme_actor(args: argparse.Namespace) -> Optional[str]:
+    return getattr(args, "actor", None) or env_value("RESEARCH_MEMORY_ACTOR")
+
+
+def theme_pack_path(value: Optional[str]) -> Path:
+    return Path(value).expanduser() if value else DEFAULT_THEME_PACK_PATH
+
+
+def confirm_theme_delta(args: argparse.Namespace, delta, *, action: str) -> bool:
+    if getattr(args, "dry_run", False):
+        if not getattr(args, "json", False):
+            print("Dry run: no changes applied.")
+        return False
+    if not delta.has_changes():
+        return False
+    if getattr(args, "yes", False):
+        return True
+    if getattr(args, "json", False):
+        return False
+    answer = input(f"Apply non-conflicting {action} changes? [y/N] ").strip().lower()
+    return answer in {"y", "yes"}
+
+
+def cmd_theme_export(args: argparse.Namespace) -> int:
+    path = theme_pack_path(args.path)
+    actor = theme_actor(args)
+    with connect() as conn:
+        local_pack = theme_pack_from_db(conn, exported_by=actor)
+    shared_pack = load_theme_pack(path)
+    delta = diff_theme_packs(local_pack, shared_pack)
+    if args.json:
+        print_json(
+            {
+                "path": str(path),
+                "delta": delta.to_dict(),
+                "has_changes": delta.has_changes(),
+                "has_conflicts": delta.has_conflicts(),
+            }
+        )
+    else:
+        print(f"Theme pack: {path}")
+        print(format_theme_delta(delta, title="Theme export preview"))
+        if delta.has_conflicts():
+            print("\nConflicts are left unchanged in the shared pack.")
+    if not confirm_theme_delta(args, delta, action="export"):
+        if delta.has_changes() and not args.json and not args.dry_run:
+            print("Cancelled.")
+        return 0
+    merged = merge_pack(shared_pack, local_pack, delta, exported_by=actor)
+    write_theme_pack(path, merged)
+    if not args.json:
+        print(
+            "Theme export complete: "
+            f"{len(delta.themes_to_add) + len(delta.themes_to_update)} theme change(s), "
+            f"{len(delta.memberships_to_add) + len(delta.memberships_to_update)} "
+            "membership change(s)."
+        )
+    return 0
+
+
+def cmd_theme_import(args: argparse.Namespace) -> int:
+    path = theme_pack_path(args.path)
+    if not path.exists():
+        print(f"Theme pack not found: {path}", file=sys.stderr)
+        return 1
+    incoming_pack = load_theme_pack(path)
+    with connect() as conn:
+        current_pack = theme_pack_from_db(conn)
+    delta = diff_theme_packs(incoming_pack, current_pack)
+    if args.json:
+        print_json(
+            {
+                "path": str(path),
+                "delta": delta.to_dict(),
+                "has_changes": delta.has_changes(),
+                "has_conflicts": delta.has_conflicts(),
+            }
+        )
+    else:
+        print(f"Theme pack: {path}")
+        print(format_theme_delta(delta, title="Theme import preview"))
+        if delta.has_conflicts():
+            print("\nConflicts are skipped. Resolve them explicitly before import can apply them.")
+    if not confirm_theme_delta(args, delta, action="import"):
+        if delta.has_changes() and not args.json and not args.dry_run:
+            print("Cancelled.")
+        return 0
+    with connect() as conn:
+        applied = apply_theme_pack_delta(conn, incoming_pack, delta)
+    if not args.json:
+        print(
+            "Theme import complete: "
+            f"{applied['themes']} theme change(s), "
+            f"{applied['memberships']} membership change(s)."
+        )
     return 0
 
 
@@ -1348,11 +1464,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     create.add_argument(
         "--status",
-        choices=["proposed", "canonical", "parked"],
+        choices=["proposed", "canonical", "rejected", "parked"],
         default="proposed",
         help="Theme status.",
     )
     create.add_argument("--description", help="Optional theme description.")
+    create.add_argument("--actor", help="Human or system name responsible for this decision.")
     create.set_defaults(func=cmd_create_theme)
 
     list_cmd = sub.add_parser("list-themes", help="List themes.")
@@ -1434,12 +1551,45 @@ def build_parser() -> argparse.ArgumentParser:
         default="proposed",
     )
     theme_add_ticker.add_argument("--reason")
+    theme_add_ticker.add_argument(
+        "--actor",
+        help="Human or system name responsible for this membership decision.",
+    )
     theme_add_ticker.set_defaults(func=cmd_theme_add_ticker)
 
     theme_members_cmd = sub.add_parser("theme-members", help="List ticker members for a theme.")
     theme_members_cmd.add_argument("theme")
     theme_members_cmd.add_argument("--json", action="store_true", help="Print JSON output.")
     theme_members_cmd.set_defaults(func=cmd_theme_members)
+
+    theme_export = sub.add_parser(
+        "theme-export",
+        help="Merge local DB themes into the shared theme pack after preview approval.",
+    )
+    theme_export.add_argument(
+        "path",
+        nargs="?",
+        help=f"Theme pack path. Defaults to {DEFAULT_THEME_PACK_PATH}.",
+    )
+    theme_export.add_argument("--actor", help="Name recorded as the exporter.")
+    theme_export.add_argument("--yes", action="store_true", help="Apply without prompting.")
+    theme_export.add_argument("--dry-run", action="store_true", help="Preview without writing.")
+    theme_export.add_argument("--json", action="store_true", help="Print JSON preview.")
+    theme_export.set_defaults(func=cmd_theme_export)
+
+    theme_import = sub.add_parser(
+        "theme-import",
+        help="Import the shared theme pack into the local DB after preview approval.",
+    )
+    theme_import.add_argument(
+        "path",
+        nargs="?",
+        help=f"Theme pack path. Defaults to {DEFAULT_THEME_PACK_PATH}.",
+    )
+    theme_import.add_argument("--yes", action="store_true", help="Apply without prompting.")
+    theme_import.add_argument("--dry-run", action="store_true", help="Preview without applying.")
+    theme_import.add_argument("--json", action="store_true", help="Print JSON preview.")
+    theme_import.set_defaults(func=cmd_theme_import)
 
     return parser
 

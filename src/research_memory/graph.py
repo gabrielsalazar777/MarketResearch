@@ -345,6 +345,7 @@ def add_theme_ticker_membership(
     ticker: str,
     status: str = "proposed",
     reason: Optional[str] = None,
+    actor: Optional[str] = None,
 ) -> dict[str, Any]:
     if status not in {"proposed", "canonical", "rejected"}:
         raise ValueError("Theme membership status must be proposed, canonical, or rejected.")
@@ -353,15 +354,19 @@ def add_theme_ticker_membership(
     with conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO theme_memberships (theme_id, entity_id, status, reason)
-            VALUES (%s, %s, %s, %s)
+            INSERT INTO theme_memberships (
+              theme_id, entity_id, status, reason, created_by, updated_by
+            )
+            VALUES (%s, %s, %s, %s, %s, %s)
             ON CONFLICT (theme_id, entity_id) DO UPDATE
             SET status = EXCLUDED.status,
                 reason = EXCLUDED.reason,
+                created_by = coalesce(theme_memberships.created_by, EXCLUDED.created_by),
+                updated_by = coalesce(EXCLUDED.updated_by, theme_memberships.updated_by),
                 updated_at = now()
             RETURNING id
             """,
-            (theme_id, entity_id, status, reason),
+            (theme_id, entity_id, status, reason, actor, actor),
         )
         membership_id = int(cur.fetchone()["id"])
     conn.commit()
@@ -424,6 +429,7 @@ def theme_members(conn: Connection, theme_identifier: str) -> list[dict[str, Any
         cur.execute(
             """
             SELECT tm.id AS membership_id, tm.status, tm.reason,
+                   tm.created_by, tm.updated_by, tm.metadata,
                    e.id AS entity_id, e.canonical_name, e.ticker, e.entity_type
             FROM theme_memberships tm
             JOIN entities e ON e.id = tm.entity_id

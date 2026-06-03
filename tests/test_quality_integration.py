@@ -31,6 +31,12 @@ from research_memory.store import (
     theme_documents,
     translate_missing_chunks,
 )
+from research_memory.theme_exchange import (
+    apply_theme_pack_delta,
+    diff_theme_packs,
+    empty_theme_pack,
+    theme_pack_from_db,
+)
 from research_memory.translation import TranslationBatch, TranslationOutput, TranslationUsage
 
 
@@ -689,3 +695,37 @@ def test_graph_sync_projects_relational_truth_into_age(pg_conn):
                 (graph_name, graph_name),
             )
         pg_conn.commit()
+
+
+def test_theme_exchange_imports_rejected_membership_with_actor(pg_conn):
+    incoming = empty_theme_pack(exported_by="Gabe")
+    incoming["themes"] = [
+        {
+            "name": "AI Accelerators And Memory",
+            "status": "canonical",
+            "description": "AI compute supply chain.",
+            "aliases": ["AI Accelerators And Memory", "AI compute"],
+            "updated_by": "Gabe",
+        }
+    ]
+    incoming["memberships"] = [
+        {
+            "theme": "AI Accelerators And Memory",
+            "ticker": "TSLA",
+            "status": "rejected",
+            "reason": "Not a direct accelerator supply-chain name.",
+            "updated_by": "Gabe",
+        }
+    ]
+    current = theme_pack_from_db(pg_conn)
+    delta = diff_theme_packs(incoming, current)
+
+    applied = apply_theme_pack_delta(pg_conn, incoming, delta)
+    exported = theme_pack_from_db(pg_conn)
+
+    assert applied == {"themes": 1, "memberships": 1}
+    assert exported["themes"][0]["status"] == "canonical"
+    assert exported["themes"][0]["updated_by"] == "Gabe"
+    assert exported["memberships"][0]["ticker"] == "TSLA"
+    assert exported["memberships"][0]["status"] == "rejected"
+    assert exported["memberships"][0]["updated_by"] == "Gabe"

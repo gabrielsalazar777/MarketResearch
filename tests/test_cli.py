@@ -8,6 +8,7 @@ from psycopg.errors import UndefinedTable
 import research_memory.cli as cli
 from research_memory.inbox import InboxFileResult, InboxIngestionResult
 from research_memory.store import IngestionResult
+from research_memory.theme_exchange import empty_theme_pack
 
 
 def article_candidate():
@@ -171,3 +172,34 @@ def test_configure_standard_streams_allows_utf8_query_output(monkeypatch):
 
     stdout.flush()
     assert "MRVL 雪" in stdout_buffer.getvalue().decode("utf-8")
+
+
+def test_cmd_theme_import_prompts_before_applying(tmp_path, monkeypatch, capsys):
+    pack = empty_theme_pack(exported_by="Gabe")
+    pack["themes"] = [{"name": "Space Economy And Launch", "status": "canonical"}]
+    path = tmp_path / "theme-pack.json"
+    path.write_text(json.dumps(pack), encoding="utf-8")
+    applied = False
+
+    def fake_apply(_conn, _incoming, _delta):
+        nonlocal applied
+        applied = True
+        return {"themes": 1, "memberships": 0}
+
+    monkeypatch.setattr(cli, "connect", lambda: nullcontext(object()))
+    monkeypatch.setattr(cli, "theme_pack_from_db", lambda _conn: empty_theme_pack())
+    monkeypatch.setattr(cli, "apply_theme_pack_delta", fake_apply)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+
+    assert (
+        cli.cmd_theme_import(
+            Namespace(path=str(path), yes=False, dry_run=False, json=False)
+        )
+        == 0
+    )
+
+    output = capsys.readouterr().out
+    assert "Theme import preview" in output
+    assert "Themes to add" in output
+    assert "Cancelled." in output
+    assert applied is False
