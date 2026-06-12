@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import asdict, dataclass
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 from psycopg import sql
 from psycopg import Connection
@@ -15,6 +15,8 @@ from psycopg.types.json import Jsonb
 from .entities import normalize_alias, normalize_ticker
 
 GRAPH_NAME = "research_memory"
+GRAPH_SYNC_NODE_BATCH_SIZE = 250
+GRAPH_SYNC_EDGE_BATCH_SIZE = 10
 NODE_TYPES = {"source", "document", "chunk", "entity", "theme"}
 EDGE_STATUSES = {"active", "proposed", "canonical", "rejected"}
 EDGE_CREATORS = {"system", "auto", "human", "llm"}
@@ -708,16 +710,29 @@ def ensure_age_session(conn: Connection) -> None:
             ) from exc
 
 
-def sync_age_graph(conn: Connection, *, graph_name: str = GRAPH_NAME) -> GraphSyncResult:
+def sync_age_graph(
+    conn: Connection,
+    *,
+    graph_name: str = GRAPH_NAME,
+    node_batch_size: int = GRAPH_SYNC_NODE_BATCH_SIZE,
+    edge_batch_size: int = GRAPH_SYNC_EDGE_BATCH_SIZE,
+    progress: Optional[Callable[[str], None]] = None,
+) -> GraphSyncResult:
+    if node_batch_size <= 0:
+        raise ValueError("node_batch_size must be positive.")
+    if edge_batch_size <= 0:
+        raise ValueError("edge_batch_size must be positive.")
     ensure_age_session(conn)
+    if progress:
+        progress(f"Graph sync: rebuilding AGE graph {graph_name}.")
     drop_age_graph(conn, graph_name)
     create_age_graph(conn, graph_name)
     nodes = all_graph_nodes(conn)
     edges = all_graph_edges(conn)
-    for node in nodes:
-        create_age_node(conn, graph_name, node)
-    for edge in edges:
-        create_age_edge(conn, graph_name, edge)
+    if progress:
+        progress(f"Graph sync: projecting {len(nodes)} node(s) and {len(edges)} edge(s).")
+    create_age_nodes(conn, graph_name, nodes, batch_size=node_batch_size, progress=progress)
+    create_age_edges(conn, graph_name, edges, batch_size=edge_batch_size, progress=progress)
     conn.commit()
     return GraphSyncResult(graph_name=graph_name, nodes_created=len(nodes), edges_created=len(edges))
 
@@ -746,6 +761,33 @@ def create_age_node(conn: Connection, graph_name: str, node: NodeRef) -> None:
     execute_cypher(conn, graph_name, cypher)
 
 
+def create_age_nodes(
+    conn: Connection,
+    graph_name: str,
+    nodes: Sequence[NodeRef],
+    *,
+    batch_size: int = GRAPH_SYNC_NODE_BATCH_SIZE,
+    progress: Optional[Callable[[str], None]] = None,
+) -> None:
+    total = len(nodes)
+    for offset, batch in enumerate_batches(nodes, batch_size):
+        patterns = []
+        for node in batch:
+            properties = {
+                "key": node.node_key,
+                "node_type": node.node_type,
+                "db_id": node.node_id,
+                "name": node.name,
+                **node.metadata,
+            }
+            patterns.append(f"(:{node.label} {ag_props(properties)})")
+        if patterns:
+            execute_cypher(conn, graph_name, "CREATE " + ", ".join(patterns))
+        completed = min(offset + len(batch), total)
+        if progress and should_report_progress(completed, total, step=1000):
+            progress(f"Graph sync nodes: {completed}/{total}.")
+
+
 def create_age_edge(conn: Connection, graph_name: str, edge: dict[str, Any]) -> None:
     properties = {
         "status": edge["status"],
@@ -759,6 +801,165 @@ def create_age_edge(conn: Connection, graph_name: str, edge: dict[str, Any]) -> 
         f"CREATE (a)-[:{relationship_label(edge['relationship_type'])} {ag_props(properties)}]->(b)"
     )
     execute_cypher(conn, graph_name, cypher)
+
+
+def create_age_edges(
+    conn: Connection,
+    graph_name: str,
+    edges: Sequence[dict[str, Any]],
+    *,
+    batch_size: int = GRAPH_SYNC_EDGE_BATCH_SIZE,
+    progress: Optional[Callable[[str], None]] = None,
+) -> None:
+    total = len(edges)
+    node_ids = age_node_key_map(conn, graph_name)
+    for offset, batch in enumerate_batches(edges, batch_size):
+        for label, label_edges in edges_by_label(batch).items():
+            rows = edge_insert_rows(label_edges, node_ids)
+            if not rows:
+                continue
+            insert_age_edge_batch(conn, graph_name, label, rows)
+        completed = min(offset + len(batch), total)
+        if progress and should_report_progress(completed, total, step=1000):
+            progress(f"Graph sync edges: {completed}/{total}.")
+
+
+def edges_by_label(edges: Sequence[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for edge in edges:
+        grouped.setdefault(relationship_label(edge["relationship_type"]), []).append(edge)
+    return grouped
+
+
+def age_edge_properties(edge: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "status": edge["status"],
+        "confidence": edge["confidence"],
+        "factual": edge["factual"],
+        **edge["metadata"],
+    }
+
+
+def edge_insert_rows(
+    edges: Sequence[dict[str, Any]],
+    node_ids: dict[str, str],
+) -> list[tuple[str, str, str]]:
+    rows: list[tuple[str, str, str]] = []
+    for edge in edges:
+        from_id = node_ids.get(edge["from_node_key"])
+        to_id = node_ids.get(edge["to_node_key"])
+        if not from_id or not to_id:
+            continue
+        properties = json.dumps(
+            sanitize_ag_properties(age_edge_properties(edge)),
+            ensure_ascii=True,
+            default=str,
+        )
+        rows.append((from_id, to_id, properties))
+    return rows
+
+
+def age_node_key_map(conn: Connection, graph_name: str) -> dict[str, str]:
+    table = sql.SQL("{}.{}").format(
+        sql.Identifier(graph_name),
+        sql.Identifier("_ag_label_vertex"),
+    )
+    mapping: dict[str, str] = {}
+    with conn.cursor() as cur:
+        cur.execute(
+            sql.SQL("SELECT id::text AS id, properties::text AS properties FROM {}").format(
+                table
+            )
+        )
+        for row in cur.fetchall():
+            try:
+                properties = json.loads(row["properties"])
+            except json.JSONDecodeError:
+                continue
+            key = properties.get("key")
+            if key:
+                mapping[str(key)] = str(row["id"])
+    return mapping
+
+
+def insert_age_edge_batch(
+    conn: Connection,
+    graph_name: str,
+    label: str,
+    rows: Sequence[tuple[str, str, str]],
+) -> None:
+    label_row = ensure_age_edge_label(conn, graph_name, label)
+    table = sql.SQL("{}.{}").format(sql.Identifier(graph_name), sql.Identifier(label))
+    placeholders = ", ".join(
+        ["(%s::ag_catalog.graphid, %s::ag_catalog.graphid, %s::ag_catalog.agtype)"]
+        * len(rows)
+    )
+    params: list[Any] = []
+    for from_id, to_id, properties in rows:
+        params.extend([from_id, to_id, properties])
+    params.extend([label_row["id"], quoted_regclass(graph_name, label_row["seq_name"])])
+    with conn.cursor() as cur:
+        cur.execute(
+            sql.SQL(
+                f"""
+                WITH payload(start_id, end_id, properties) AS (
+                    VALUES {placeholders}
+                )
+                INSERT INTO {{}} (id, start_id, end_id, properties)
+                SELECT ag_catalog._graphid(%s, nextval(%s::regclass)),
+                       start_id,
+                       end_id,
+                       properties
+                FROM payload
+                """
+            ).format(table),
+            params,
+        )
+
+
+def ensure_age_edge_label(conn: Connection, graph_name: str, label: str) -> dict[str, Any]:
+    row = age_edge_label(conn, graph_name, label)
+    if row:
+        return row
+    with conn.cursor() as cur:
+        cur.execute("SELECT ag_catalog.create_elabel(%s, %s)", (graph_name, label))
+    row = age_edge_label(conn, graph_name, label)
+    if not row:
+        raise RuntimeError(f"AGE edge label was not created: {label}")
+    return row
+
+
+def age_edge_label(conn: Connection, graph_name: str, label: str) -> Optional[dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, seq_name
+            FROM ag_catalog.ag_label
+            WHERE graph = (SELECT graphid FROM ag_catalog.ag_graph WHERE name = %s)
+              AND name = %s
+              AND kind = 'e'
+            """,
+            (graph_name, label),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+def quoted_regclass(schema_name: str, sequence_name: str) -> str:
+    escaped_schema = schema_name.replace('"', '""')
+    escaped_sequence = sequence_name.replace('"', '""')
+    return f'"{escaped_schema}"."{escaped_sequence}"'
+
+
+def enumerate_batches(items: Sequence[Any], batch_size: int) -> Iterable[tuple[int, Sequence[Any]]]:
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
+    for offset in range(0, len(items), batch_size):
+        yield offset, items[offset : offset + batch_size]
+
+
+def should_report_progress(completed: int, total: int, *, step: int) -> bool:
+    return completed >= total or completed % step == 0
 
 
 def execute_cypher(conn: Connection, graph_name: str, cypher: str) -> None:
@@ -779,16 +980,29 @@ def execute_cypher(conn: Connection, graph_name: str, cypher: str) -> None:
 
 def ag_props(values: dict[str, Any]) -> str:
     items = []
+    for key, value in sanitize_ag_properties(values).items():
+        items.append(f"{key}: {ag_value(value)}")
+    return "{" + ", ".join(items) + "}"
+
+
+def sanitize_ag_properties(values: dict[str, Any]) -> dict[str, Any]:
+    sanitized: dict[str, Any] = {}
     for key, value in values.items():
         if value is None:
             continue
-        safe_key = re.sub(r"[^A-Za-z0-9_]", "_", key).strip("_")
-        if not safe_key:
-            continue
-        if safe_key[0].isdigit():
-            safe_key = f"p_{safe_key}"
-        items.append(f"{safe_key}: {ag_value(value)}")
-    return "{" + ", ".join(items) + "}"
+        safe_key = safe_ag_property_key(key)
+        if safe_key:
+            sanitized[safe_key] = value
+    return sanitized
+
+
+def safe_ag_property_key(key: str) -> str:
+    safe_key = re.sub(r"[^A-Za-z0-9_]", "_", key).strip("_")
+    if not safe_key:
+        return ""
+    if safe_key[0].isdigit() or safe_key in {"from_key", "to_key"}:
+        safe_key = f"p_{safe_key}"
+    return safe_key
 
 
 def ag_value(value: Any) -> str:

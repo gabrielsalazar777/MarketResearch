@@ -1,6 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+call scripts\phase_timing.cmd init
 
 echo Research Memory inbox ingestion
 echo Working directory: %CD%
@@ -57,6 +58,7 @@ if not exist "data\failed\articles" mkdir "data\failed\articles"
 if not exist "data\failed\pdfs" mkdir "data\failed\pdfs"
 if not exist "data\failed\newsletters" mkdir "data\failed\newsletters"
 
+call scripts\phase_timing.cmd start "Start local Docker database"
 set "DB_IMAGE=marketresearch/research-memory-db:pg16-pgvector-age"
 set "COMPOSE_BUILD_ARGS="
 if "%RESEARCH_MEMORY_REBUILD_DB%"=="1" (
@@ -82,7 +84,9 @@ if errorlevel 1 (
   docker-compose up -d %COMPOSE_BUILD_ARGS%
 )
 if errorlevel 1 goto fail
+call scripts\phase_timing.cmd end
 
+call scripts\phase_timing.cmd start "Prepare Python environment"
 if not exist ".venv" (
   %PYTHON_CMD% -m venv .venv
   if errorlevel 1 goto fail
@@ -99,7 +103,9 @@ if errorlevel 1 (
 
 python -m pip install -e .
 if errorlevel 1 goto fail
+call scripts\phase_timing.cmd end
 
+call scripts\phase_timing.cmd start "Database health, migrations, and preflight"
 research-memory db-health
 if errorlevel 1 goto fail
 
@@ -110,30 +116,39 @@ for /f %%i in ('python scripts\docker_document_count.py') do set "DOCS_BEFORE=%%
 if errorlevel 1 goto fail
 python scripts\verify_inbox_ingest.py --preflight --current %DOCS_BEFORE%
 if errorlevel 1 goto fail
+call scripts\phase_timing.cmd end
 
+call scripts\phase_timing.cmd start "Ingest local inbox"
 research-memory ingest-inbox --skip-migrate --hide-article-candidates
 if errorlevel 1 goto fail
+call scripts\phase_timing.cmd end
 
+call scripts\phase_timing.cmd start "Verify inbox ingest"
 for /f %%i in ('python scripts\docker_document_count.py') do set "DOCS_AFTER=%%i"
 if errorlevel 1 goto fail
 set "LATEST_LOG="
 for /f "delims=" %%i in ('dir /b /o-d data\logs\ingest-inbox-*.json 2^>nul') do if not defined LATEST_LOG set "LATEST_LOG=data\logs\%%i"
 python scripts\verify_inbox_ingest.py --before %DOCS_BEFORE% --after %DOCS_AFTER% --log "%LATEST_LOG%"
 if errorlevel 1 goto fail
+call scripts\phase_timing.cmd end
 
 set "LANGUAGE_LIMIT=%RESEARCH_MEMORY_LANGUAGE_LIMIT%"
 if "%LANGUAGE_LIMIT%"=="" set "LANGUAGE_LIMIT=10000"
 echo.
 echo Detecting languages with limit %LANGUAGE_LIMIT%...
+call scripts\phase_timing.cmd start "Detect languages"
 research-memory detect-languages --limit %LANGUAGE_LIMIT%
 if errorlevel 1 goto fail
+call scripts\phase_timing.cmd end
 
 set "QUALITY_LIMIT=%RESEARCH_MEMORY_QUALITY_LIMIT%"
 if "%QUALITY_LIMIT%"=="" set "QUALITY_LIMIT=1000"
 echo.
 echo Scoring document quality with limit %QUALITY_LIMIT%...
+call scripts\phase_timing.cmd start "Score document quality"
 research-memory score-quality --limit %QUALITY_LIMIT%
 if errorlevel 1 goto fail
+call scripts\phase_timing.cmd end
 
 set "HAS_OPENAI=0"
 python -c "from research_memory.config import env_value; raise SystemExit(0 if env_value('OPENAI_API_KEY','OPENAI_KEY') else 1)" >nul 2>nul
@@ -144,8 +159,10 @@ if "%TRANSLATION_LIMIT%"=="" set "TRANSLATION_LIMIT=500"
 if "%HAS_OPENAI%"=="1" (
   echo.
   echo Translating missing non-English tweet chunks with limit %TRANSLATION_LIMIT%...
+  call scripts\phase_timing.cmd start "Translate missing non-English tweet chunks"
   research-memory translate-missing --limit %TRANSLATION_LIMIT%
   if errorlevel 1 echo Translation failed; continuing after preserving completed ingestion.
+  call scripts\phase_timing.cmd end
 ) else (
   echo.
   echo Skipping translations: no OPENAI_KEY or OPENAI_API_KEY found.
@@ -153,16 +170,20 @@ if "%HAS_OPENAI%"=="1" (
 
 echo.
 echo Syncing graph projection...
+call scripts\phase_timing.cmd start "Sync graph projection"
 research-memory graph-sync
 if errorlevel 1 goto fail
+call scripts\phase_timing.cmd end
 
 set "EMBED_LIMIT=%RESEARCH_MEMORY_EMBED_LIMIT%"
 if "%EMBED_LIMIT%"=="" set "EMBED_LIMIT=500"
 if "%HAS_OPENAI%"=="1" (
   echo.
   echo Embedding missing chunks with limit %EMBED_LIMIT%...
+  call scripts\phase_timing.cmd start "Embed original chunks"
   research-memory embed-chunks --limit %EMBED_LIMIT%
   if errorlevel 1 goto fail
+  call scripts\phase_timing.cmd end
 ) else (
   echo.
   echo Skipping embeddings: no OPENAI_KEY or OPENAI_API_KEY found.
@@ -173,18 +194,25 @@ if "%TRANSLATION_EMBED_LIMIT%"=="" set "TRANSLATION_EMBED_LIMIT=500"
 if "%HAS_OPENAI%"=="1" (
   echo.
   echo Embedding translated chunks with limit %TRANSLATION_EMBED_LIMIT%...
+  call scripts\phase_timing.cmd start "Embed translated chunks"
   research-memory embed-translations --limit %TRANSLATION_EMBED_LIMIT%
   if errorlevel 1 echo Translation embedding failed; continuing after preserving completed ingestion.
+  call scripts\phase_timing.cmd end
 )
 
 echo.
 echo Done. Drop future tweet JSON files into inbox\tweets, Markdown articles or X Article export JSON files into inbox\articles, PDFs into inbox\pdfs, or newsletter .eml files into inbox\newsletters and run this again.
 echo.
+call scripts\phase_timing.cmd start "Print X Article candidates"
 research-memory article-candidates-from-log "%LATEST_LOG%"
+if errorlevel 1 goto fail
+call scripts\phase_timing.cmd end
+call scripts\phase_timing.cmd total "Total ingestion runtime"
 pause
 exit /b 0
 
 :fail
+call scripts\phase_timing.cmd fail
 echo.
 echo Ingestion failed. Check the messages above.
 pause

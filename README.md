@@ -78,6 +78,7 @@ The script will:
 - convert processed newsletter emails into clean structured Markdown after successful ingestion;
 - move successful processed artifacts to `data/processed/`;
 - move failed files to `data/failed/` with an error note;
+- print `START` / `DONE` timing lines for each major phase so slow runs can be diagnosed;
 - score document quality;
 - sync the graph projection;
 - embed missing chunks if `OPENAI_KEY` or `OPENAI_API_KEY` is configured.
@@ -153,6 +154,7 @@ Windows:
 The sync command:
 
 - pulls `origin/main` with fast-forward only;
+- prints per-phase timing lines for git pull/ingest, language detection, quality scoring, graph sync, embeddings, and verification;
 - on first run, considers all tracked files in `data/processed/`;
 - on later runs, considers only processed evidence files introduced by the pull;
 - skips files already synced by the same path and SHA-256 content;

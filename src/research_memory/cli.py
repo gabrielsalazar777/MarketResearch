@@ -8,6 +8,7 @@ import sys
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Dict, Iterable, List, Optional
 
 from psycopg.errors import UndefinedTable
@@ -148,6 +149,36 @@ def configure_standard_streams() -> None:
 
 def print_json(payload: Any) -> None:
     print(json.dumps(payload, indent=2, default=str, ensure_ascii=False))
+
+
+def progress_stream(json_mode: bool):
+    return sys.stderr if json_mode else sys.stdout
+
+
+def emit_progress(message: str, *, json_mode: bool = False) -> None:
+    stamp = datetime.now().strftime("%H:%M:%S")
+    print(f"[{stamp}] {message}", file=progress_stream(json_mode), flush=True)
+
+
+def phase_start(name: str, *, json_mode: bool = False) -> float:
+    emit_progress(f"START: {name}", json_mode=json_mode)
+    return perf_counter()
+
+
+def phase_done(
+    name: str,
+    started_at: float,
+    *,
+    json_mode: bool = False,
+    detail: Optional[str] = None,
+) -> None:
+    elapsed = perf_counter() - started_at
+    suffix = f" | {detail}" if detail else ""
+    emit_progress(f"DONE: {name} ({elapsed:.1f}s){suffix}", json_mode=json_mode)
+
+
+def progress_callback(json_mode: bool):
+    return lambda message: emit_progress(message, json_mode=json_mode)
 
 
 def print_results(results: Iterable[Dict[str, Any]]) -> None:
@@ -350,6 +381,7 @@ def cmd_embed_chunks(args: argparse.Namespace) -> int:
     dimensions = args.dimensions or embedding_dimensions()
     batch_size = args.batch_size or embedding_batch_size()
     provider = OpenAIEmbeddingClient.from_env()
+    started_at = phase_start("Embed original chunks", json_mode=True)
     with connect() as conn:
         result = embed_missing_chunks(
             conn,
@@ -358,7 +390,14 @@ def cmd_embed_chunks(args: argparse.Namespace) -> int:
             dimensions=dimensions,
             batch_size=batch_size,
             limit=args.limit,
+            progress=progress_callback(True),
         )
+    phase_done(
+        "Embed original chunks",
+        started_at,
+        json_mode=True,
+        detail=f"{result.chunks_embedded}/{result.chunks_seen} embedded, batches={result.batches}",
+    )
     print_json(result.__dict__)
     return 0
 
@@ -412,6 +451,7 @@ def cmd_embed_translations(args: argparse.Namespace) -> int:
     dimensions = args.dimensions or embedding_dimensions()
     batch_size = args.batch_size or embedding_batch_size()
     provider = OpenAIEmbeddingClient.from_env()
+    started_at = phase_start("Embed translated chunks", json_mode=args.json)
     with connect() as conn:
         result = embed_missing_translations(
             conn,
@@ -421,7 +461,17 @@ def cmd_embed_translations(args: argparse.Namespace) -> int:
             dimensions=dimensions,
             batch_size=batch_size,
             limit=args.limit,
+            progress=progress_callback(args.json),
         )
+    phase_done(
+        "Embed translated chunks",
+        started_at,
+        json_mode=args.json,
+        detail=(
+            f"{result.translations_embedded}/{result.translations_seen} embedded, "
+            f"batches={result.batches}"
+        ),
+    )
     print_json(result.__dict__) if args.json else print(
         "Translation embeddings complete: "
         f"{result.translations_embedded}/{result.translations_seen} translation(s), "
@@ -577,6 +627,7 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
     base_dir = Path(args.base_dir)
     repo_dir = Path(args.repo_dir) if args.repo_dir else default_repo_dir_for_base(base_dir)
     with connect() as conn:
+        started_at = phase_start("Shared evidence pull and ingest", json_mode=args.json)
         result = sync_shared_processed_evidence(
             conn,
             repo_dir=repo_dir,
@@ -589,12 +640,38 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
             include_untracked=args.include_untracked,
             before_ingest=None if args.skip_migrate else apply_migrations,
         )
+        phase_done(
+            "Shared evidence pull and ingest",
+            started_at,
+            json_mode=args.json,
+            detail=(
+                f"{result.files_ingested} ingested, {result.files_skipped} skipped, "
+                f"{result.files_failed} failed"
+            ),
+        )
+        started_at = phase_start("Detect languages", json_mode=args.json)
         language_result = detect_missing_languages(conn, limit=args.language_limit)
+        phase_done(
+            "Detect languages",
+            started_at,
+            json_mode=args.json,
+            detail=(
+                f"{language_result.documents_updated} document(s), "
+                f"{language_result.chunks_updated} chunk(s)"
+            ),
+        )
+        started_at = phase_start("Score document quality", json_mode=args.json)
         quality_result = score_documents_quality(
             conn,
             limit=args.quality_limit,
             scorer_version=args.scorer_version,
             rescore=False,
+        )
+        phase_done(
+            "Score document quality",
+            started_at,
+            json_mode=args.json,
+            detail=f"{quality_result.events_inserted} event(s), labels={quality_result.labels}",
         )
         conn.commit()
     translation_payload: Dict[str, Any] = {"status": "skipped", "reason": "disabled"}
@@ -602,6 +679,10 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
         if env_value("OPENAI_API_KEY", "OPENAI_KEY"):
             translation_provider = OpenAITranslationClient.from_env()
             try:
+                started_at = phase_start(
+                    "Translate missing non-English tweet chunks",
+                    json_mode=args.json,
+                )
                 with connect() as conn:
                     translation_result = translate_missing_chunks(
                         conn,
@@ -614,23 +695,49 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
                         include_noise=args.include_noise_translations,
                     )
                 translation_payload = {"status": "ok", **translation_result.__dict__}
+                phase_done(
+                    "Translate missing non-English tweet chunks",
+                    started_at,
+                    json_mode=args.json,
+                    detail=(
+                        f"{translation_result.chunks_translated}/"
+                        f"{translation_result.chunks_seen} translated"
+                    ),
+                )
             except Exception as exc:
                 translation_payload = {
                     "status": "failed",
                     "error": f"{type(exc).__name__}: {exc}",
                 }
+                phase_done(
+                    "Translate missing non-English tweet chunks",
+                    started_at,
+                    json_mode=args.json,
+                    detail=f"failed: {type(exc).__name__}",
+                )
         else:
             translation_payload = {
                 "status": "skipped",
                 "reason": "missing_openai_key",
             }
+            emit_progress("SKIP: Translate missing non-English tweet chunks | missing OpenAI key", json_mode=args.json)
+    else:
+        emit_progress("SKIP: Translate missing non-English tweet chunks | disabled", json_mode=args.json)
+    started_at = phase_start("Graph sync", json_mode=args.json)
     with connect() as conn:
-        graph_result = sync_age_graph(conn)
+        graph_result = sync_age_graph(conn, progress=progress_callback(args.json))
         conn.commit()
+    phase_done(
+        "Graph sync",
+        started_at,
+        json_mode=args.json,
+        detail=f"{graph_result.nodes_created} nodes, {graph_result.edges_created} edges",
+    )
     embedding_payload: Dict[str, Any] = {"status": "skipped", "reason": "disabled"}
     if not args.no_embed:
         if env_value("OPENAI_API_KEY", "OPENAI_KEY"):
             provider = OpenAIEmbeddingClient.from_env()
+            started_at = phase_start("Embed original chunks", json_mode=args.json)
             with connect() as conn:
                 embedding_result = embed_missing_chunks(
                     conn,
@@ -639,18 +746,32 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
                     dimensions=args.dimensions or embedding_dimensions(),
                     batch_size=args.batch_size or embedding_batch_size(),
                     limit=args.embed_limit,
+                    progress=progress_callback(args.json),
                 )
             embedding_payload = {"status": "ok", **embedding_result.__dict__}
+            phase_done(
+                "Embed original chunks",
+                started_at,
+                json_mode=args.json,
+                detail=(
+                    f"{embedding_result.chunks_embedded}/"
+                    f"{embedding_result.chunks_seen} embedded"
+                ),
+            )
         else:
             embedding_payload = {
                 "status": "skipped",
                 "reason": "missing_openai_key",
             }
+            emit_progress("SKIP: Embed original chunks | missing OpenAI key", json_mode=args.json)
+    else:
+        emit_progress("SKIP: Embed original chunks | disabled", json_mode=args.json)
     translation_embedding_payload: Dict[str, Any] = {"status": "skipped", "reason": "disabled"}
     if not args.no_embed:
         if env_value("OPENAI_API_KEY", "OPENAI_KEY"):
             provider = OpenAIEmbeddingClient.from_env()
             try:
+                started_at = phase_start("Embed translated chunks", json_mode=args.json)
                 with connect() as conn:
                     translation_embedding_result = embed_missing_translations(
                         conn,
@@ -660,21 +781,40 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
                         dimensions=args.dimensions or embedding_dimensions(),
                         batch_size=args.batch_size or embedding_batch_size(),
                         limit=args.translation_embed_limit,
+                        progress=progress_callback(args.json),
                     )
                 translation_embedding_payload = {
                     "status": "ok",
                     **translation_embedding_result.__dict__,
                 }
+                phase_done(
+                    "Embed translated chunks",
+                    started_at,
+                    json_mode=args.json,
+                    detail=(
+                        f"{translation_embedding_result.translations_embedded}/"
+                        f"{translation_embedding_result.translations_seen} embedded"
+                    ),
+                )
             except Exception as exc:
                 translation_embedding_payload = {
                     "status": "failed",
                     "error": f"{type(exc).__name__}: {exc}",
                 }
+                phase_done(
+                    "Embed translated chunks",
+                    started_at,
+                    json_mode=args.json,
+                    detail=f"failed: {type(exc).__name__}",
+                )
         else:
             translation_embedding_payload = {
                 "status": "skipped",
                 "reason": "missing_openai_key",
             }
+            emit_progress("SKIP: Embed translated chunks | missing OpenAI key", json_mode=args.json)
+    else:
+        emit_progress("SKIP: Embed translated chunks | disabled", json_mode=args.json)
 
     payload = {
         "shared_evidence": result_to_dict(result),
@@ -860,8 +1000,15 @@ def cmd_theme(args: argparse.Namespace) -> int:
 
 
 def cmd_graph_sync(args: argparse.Namespace) -> int:
+    started_at = phase_start("Graph sync", json_mode=args.json)
     with connect() as conn:
-        result = sync_age_graph(conn)
+        result = sync_age_graph(conn, progress=progress_callback(args.json))
+    phase_done(
+        "Graph sync",
+        started_at,
+        json_mode=args.json,
+        detail=f"{result.nodes_created} nodes, {result.edges_created} edges",
+    )
     payload = asdict(result)
     if args.json:
         print_json(payload)

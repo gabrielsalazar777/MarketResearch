@@ -1,5 +1,33 @@
 from research_memory.parsers import ParsedPdfDocument, ParsedPdfPage
-from research_memory.store import build_pdf_page_chunks, merge_hybrid_results
+from research_memory.store import (
+    build_pdf_page_chunks,
+    merge_hybrid_results,
+    update_chunk_embeddings,
+    upsert_translation_embeddings,
+)
+
+
+class RecordingCursor:
+    def __init__(self) -> None:
+        self.calls = []
+        self.rowcount = 2
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, query, params=None):
+        self.calls.append((str(query), list(params or [])))
+
+
+class RecordingConnection:
+    def __init__(self) -> None:
+        self.cursor_obj = RecordingCursor()
+
+    def cursor(self):
+        return self.cursor_obj
 
 
 def test_build_pdf_page_chunks_keeps_page_metadata():
@@ -101,3 +129,43 @@ def test_merge_hybrid_results_downranks_noise():
 
     assert merged[0]["document_id"] == 2
     assert merged[1]["document_id"] == 1
+
+
+def test_update_chunk_embeddings_uses_one_batch_statement():
+    conn = RecordingConnection()
+
+    updated = update_chunk_embeddings(
+        conn,
+        rows=[(1, [0.1, 0.2]), (2, [0.3, 0.4])],
+        model="test-model",
+    )
+
+    assert updated == 2
+    assert len(conn.cursor_obj.calls) == 1
+    query, params = conn.cursor_obj.calls[0]
+    assert "UPDATE document_chunks AS dc" in query
+    assert params == ["test-model", 1, "[0.1,0.2]", 2, "[0.3,0.4]"]
+
+
+def test_upsert_translation_embeddings_uses_one_batch_statement():
+    conn = RecordingConnection()
+
+    updated = upsert_translation_embeddings(
+        conn,
+        rows=[(10, [0.1, 0.2]), (11, [0.3, 0.4])],
+        model="test-model",
+    )
+
+    assert updated == 2
+    assert len(conn.cursor_obj.calls) == 1
+    query, params = conn.cursor_obj.calls[0]
+    assert "INSERT INTO chunk_translation_embeddings" in query
+    assert "ON CONFLICT" in query
+    assert params == [
+        10,
+        "[0.1,0.2]",
+        "test-model",
+        11,
+        "[0.3,0.4]",
+        "test-model",
+    ]

@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from psycopg import Connection
 from psycopg.rows import DictRow
@@ -922,6 +922,34 @@ def update_chunk_embedding(
         )
 
 
+def update_chunk_embeddings(
+    conn: Connection,
+    *,
+    rows: Iterable[tuple[int, List[float]]],
+    model: str,
+) -> int:
+    values = [(int(chunk_id), embedding_to_pgvector(embedding)) for chunk_id, embedding in rows]
+    if not values:
+        return 0
+    placeholders = ", ".join(["(%s, %s::vector)"] * len(values))
+    params: list[Any] = [model]
+    for chunk_id, embedding in values:
+        params.extend([chunk_id, embedding])
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            UPDATE document_chunks AS dc
+            SET embedding = payload.embedding,
+                embedding_model = %s,
+                updated_at = now()
+            FROM (VALUES {placeholders}) AS payload(id, embedding)
+            WHERE dc.id = payload.id
+            """,
+            params,
+        )
+        return cur.rowcount
+
+
 def embed_missing_chunks(
     conn: Connection,
     *,
@@ -930,6 +958,7 @@ def embed_missing_chunks(
     dimensions: int,
     batch_size: int,
     limit: int,
+    progress: Optional[Callable[[str], None]] = None,
 ) -> EmbeddingResult:
     if dimensions != 1536:
         raise ValueError("Current schema stores vector(1536); use 1536 dimensions.")
@@ -952,21 +981,21 @@ def embed_missing_chunks(
             break
 
         texts = [chunk["text"] for chunk in chunks]
+        if progress:
+            progress(f"Embedding batch {batches + 1}: requesting {len(chunks)} chunk(s).")
         batch = provider.embed_texts(texts, model=model, dimensions=dimensions)
         if len(batch.embeddings) != len(chunks):
             raise RuntimeError("Embedding provider returned an unexpected vector count.")
 
+        update_rows: list[tuple[int, List[float]]] = []
         for chunk, embedding in zip(chunks, batch.embeddings):
             if len(embedding) != dimensions:
                 raise RuntimeError(
                     f"Embedding dimension mismatch: expected {dimensions}, got {len(embedding)}."
                 )
-            update_chunk_embedding(
-                conn,
-                chunk_id=int(chunk["id"]),
-                embedding=embedding,
-                model=model,
-            )
+            update_rows.append((int(chunk["id"]), embedding))
+
+        update_chunk_embeddings(conn, rows=update_rows, model=model)
 
         conn.commit()
         count = len(chunks)
@@ -976,6 +1005,8 @@ def embed_missing_chunks(
         prompt_tokens += batch.usage.prompt_tokens
         total_tokens += batch.usage.total_tokens
         remaining -= count
+        if progress:
+            progress(f"Embedding progress: {chunks_embedded} chunk(s) embedded.")
 
     return EmbeddingResult(
         chunks_seen=chunks_seen,
@@ -1409,6 +1440,38 @@ def upsert_translation_embedding(
         )
 
 
+def upsert_translation_embeddings(
+    conn: Connection,
+    *,
+    rows: Iterable[tuple[int, List[float]]],
+    model: str,
+) -> int:
+    values = [
+        (int(translation_id), embedding_to_pgvector(embedding), model)
+        for translation_id, embedding in rows
+    ]
+    if not values:
+        return 0
+    placeholders = ", ".join(["(%s, %s::vector, %s)"] * len(values))
+    params: list[Any] = []
+    for translation_id, embedding, row_model in values:
+        params.extend([translation_id, embedding, row_model])
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            INSERT INTO chunk_translation_embeddings (
+              translation_id, embedding, embedding_model
+            )
+            VALUES {placeholders}
+            ON CONFLICT (translation_id, embedding_model) DO UPDATE
+            SET embedding = EXCLUDED.embedding,
+                updated_at = now()
+            """,
+            params,
+        )
+        return cur.rowcount
+
+
 def embed_missing_translations(
     conn: Connection,
     *,
@@ -1418,6 +1481,7 @@ def embed_missing_translations(
     dimensions: int,
     batch_size: int,
     limit: int,
+    progress: Optional[Callable[[str], None]] = None,
 ) -> TranslationEmbeddingResult:
     if dimensions != 1536:
         raise ValueError("Current schema stores vector(1536); use 1536 dimensions.")
@@ -1444,20 +1508,22 @@ def embed_missing_translations(
         if not translations:
             break
         texts = [translation["translated_text"] for translation in translations]
+        if progress:
+            progress(
+                f"Translation embedding batch {batches + 1}: "
+                f"requesting {len(translations)} translation(s)."
+            )
         batch = provider.embed_texts(texts, model=model, dimensions=dimensions)
         if len(batch.embeddings) != len(translations):
             raise RuntimeError("Embedding provider returned an unexpected vector count.")
+        update_rows: list[tuple[int, List[float]]] = []
         for translation, embedding in zip(translations, batch.embeddings):
             if len(embedding) != dimensions:
                 raise RuntimeError(
                     f"Embedding dimension mismatch: expected {dimensions}, got {len(embedding)}."
                 )
-            upsert_translation_embedding(
-                conn,
-                translation_id=int(translation["id"]),
-                embedding=embedding,
-                model=model,
-            )
+            update_rows.append((int(translation["id"]), embedding))
+        upsert_translation_embeddings(conn, rows=update_rows, model=model)
         conn.commit()
         count = len(translations)
         translations_seen += count
@@ -1466,6 +1532,11 @@ def embed_missing_translations(
         prompt_tokens += batch.usage.prompt_tokens
         total_tokens += batch.usage.total_tokens
         remaining -= count
+        if progress:
+            progress(
+                "Translation embedding progress: "
+                f"{translations_embedded} translation(s) embedded."
+            )
 
     return TranslationEmbeddingResult(
         translations_seen=translations_seen,

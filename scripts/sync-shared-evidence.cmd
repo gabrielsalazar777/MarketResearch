@@ -1,6 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+call scripts\phase_timing.cmd init
 
 echo Research Memory shared evidence sync
 echo Working directory: %CD%
@@ -44,6 +45,7 @@ if not "%RESEARCH_MEMORY_ALLOW_CUSTOM_DB%"=="1" (
 )
 echo Using Research Memory DB: %RESEARCH_MEMORY_DATABASE_URL%
 
+call scripts\phase_timing.cmd start "Start local Docker database"
 set "DB_IMAGE=marketresearch/research-memory-db:pg16-pgvector-age"
 set "COMPOSE_BUILD_ARGS="
 if "%RESEARCH_MEMORY_REBUILD_DB%"=="1" (
@@ -69,7 +71,9 @@ if errorlevel 1 (
   docker-compose up -d %COMPOSE_BUILD_ARGS%
 )
 if errorlevel 1 goto fail
+call scripts\phase_timing.cmd end
 
+call scripts\phase_timing.cmd start "Prepare Python environment"
 if not exist ".venv" (
   %PYTHON_CMD% -m venv .venv
   if errorlevel 1 goto fail
@@ -86,7 +90,9 @@ if errorlevel 1 (
 
 python -m pip install -e .
 if errorlevel 1 goto fail
+call scripts\phase_timing.cmd end
 
+call scripts\phase_timing.cmd start "Database health, migrations, and preflight"
 research-memory db-health
 if errorlevel 1 goto fail
 
@@ -97,6 +103,7 @@ for /f %%i in ('python scripts\docker_document_count.py') do set "DOCS_BEFORE=%%
 if errorlevel 1 goto fail
 python scripts\verify_inbox_ingest.py --preflight --current %DOCS_BEFORE%
 if errorlevel 1 goto fail
+call scripts\phase_timing.cmd end
 
 set "QUALITY_LIMIT=%RESEARCH_MEMORY_QUALITY_LIMIT%"
 if "%QUALITY_LIMIT%"=="" set "QUALITY_LIMIT=1000"
@@ -108,20 +115,26 @@ set "TRANSLATION_LIMIT=%RESEARCH_MEMORY_TRANSLATION_LIMIT%"
 if "%TRANSLATION_LIMIT%"=="" set "TRANSLATION_LIMIT=500"
 set "TRANSLATION_EMBED_LIMIT=%RESEARCH_MEMORY_TRANSLATION_EMBED_LIMIT%"
 if "%TRANSLATION_EMBED_LIMIT%"=="" set "TRANSLATION_EMBED_LIMIT=500"
+call scripts\phase_timing.cmd start "Sync shared evidence pipeline"
 research-memory sync-shared-evidence --repo-dir . --base-dir . --skip-migrate --language-limit %LANGUAGE_LIMIT% --quality-limit %QUALITY_LIMIT% --translation-limit %TRANSLATION_LIMIT% --translation-embed-limit %TRANSLATION_EMBED_LIMIT% --embed-limit %EMBED_LIMIT%
 if errorlevel 1 goto fail
+call scripts\phase_timing.cmd end
 
+call scripts\phase_timing.cmd start "Verify shared evidence sync"
 for /f %%i in ('python scripts\docker_document_count.py') do set "DOCS_AFTER=%%i"
 if errorlevel 1 goto fail
 python scripts\verify_inbox_ingest.py --update --current %DOCS_AFTER%
 if errorlevel 1 goto fail
+call scripts\phase_timing.cmd end
 
 echo.
 echo Done. Shared processed evidence from main has been synced into the local database.
+call scripts\phase_timing.cmd total "Total shared sync runtime"
 pause
 exit /b 0
 
 :fail
+call scripts\phase_timing.cmd fail
 echo.
 echo Shared evidence sync failed. Check the messages above.
 pause

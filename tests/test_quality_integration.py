@@ -685,6 +685,15 @@ def test_graph_sync_projects_relational_truth_into_age(pg_conn):
                 """
             )
             assert int(str(cur.fetchone()["nodes"])) == result.nodes_created
+            cur.execute(
+                """
+                SELECT * FROM ag_catalog.cypher(
+                  'research_memory_pytest',
+                  $$ MATCH ()-[r]->() RETURN count(r) $$
+                ) AS (edges agtype)
+                """
+            )
+            assert int(str(cur.fetchone()["edges"])) == result.edges_created
     finally:
         with pg_conn.cursor() as cur:
             cur.execute(
