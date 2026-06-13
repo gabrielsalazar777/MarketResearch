@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Dict, Iterable, List, Optional
@@ -40,6 +40,7 @@ from .graph import (
     theme_members,
 )
 from .inbox import ensure_inbox_dirs, ingest_inbox
+from .language import LANGUAGE_BUCKETS, TRANSLATABLE_LANGUAGE_BUCKETS
 from .migrations import apply_migrations, migration_files
 from .parsers import is_x_article_markdown_file
 from .quality import DEFAULT_SCORER_VERSION
@@ -390,6 +391,7 @@ def cmd_embed_chunks(args: argparse.Namespace) -> int:
             dimensions=dimensions,
             batch_size=batch_size,
             limit=args.limit,
+            ingested_since=parse_datetime_arg(args.ingested_since),
             progress=progress_callback(True),
         )
     phase_done(
@@ -408,6 +410,7 @@ def cmd_detect_languages(args: argparse.Namespace) -> int:
             conn,
             limit=args.limit,
             force=args.force,
+            ingested_since=parse_datetime_arg(args.ingested_since),
         )
     print_json(result.__dict__) if args.json else print(
         "Language detection complete: "
@@ -421,7 +424,7 @@ def cmd_translate_missing(args: argparse.Namespace) -> int:
     model = args.model or translation_model()
     batch_size = args.batch_size or translation_batch_size()
     provider = None if args.dry_run else OpenAITranslationClient.from_env()
-    languages = args.language or ["ko", "ja", "cjk", "mixed_ja_ko"]
+    languages = args.language or list(TRANSLATABLE_LANGUAGE_BUCKETS)
     document_type = None if args.document_type == "all" else args.document_type
     with connect() as conn:
         result = translate_missing_chunks(
@@ -436,12 +439,14 @@ def cmd_translate_missing(args: argparse.Namespace) -> int:
             force=args.force,
             document_type=document_type,
             languages=languages,
+            ingested_since=parse_datetime_arg(args.ingested_since),
             dry_run=args.dry_run,
         )
     print_json(result.__dict__) if args.json else print(
         "Translation complete: "
         f"{result.chunks_translated}/{result.chunks_seen} chunk(s), "
-        f"batches={result.batches}, model={result.model}."
+        f"batches={result.batches}, model={result.model}, "
+        f"prompt_versions={result.prompt_versions}."
     )
     return 0
 
@@ -461,6 +466,7 @@ def cmd_embed_translations(args: argparse.Namespace) -> int:
             dimensions=dimensions,
             batch_size=batch_size,
             limit=args.limit,
+            ingested_since=parse_datetime_arg(args.ingested_since),
             progress=progress_callback(args.json),
         )
     phase_done(
@@ -487,6 +493,7 @@ def cmd_score_quality(args: argparse.Namespace) -> int:
             limit=args.limit,
             scorer_version=args.scorer_version,
             rescore=args.rescore,
+            ingested_since=parse_datetime_arg(args.ingested_since),
         )
     print_json(result.__dict__)
     return 0
@@ -626,6 +633,7 @@ def cmd_sync_gmail_newsletters(args: argparse.Namespace) -> int:
 def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
     base_dir = Path(args.base_dir)
     repo_dir = Path(args.repo_dir) if args.repo_dir else default_repo_dir_for_base(base_dir)
+    run_started_at = datetime.now(timezone.utc)
     with connect() as conn:
         started_at = phase_start("Shared evidence pull and ingest", json_mode=args.json)
         result = sync_shared_processed_evidence(
@@ -650,7 +658,11 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
             ),
         )
         started_at = phase_start("Detect languages", json_mode=args.json)
-        language_result = detect_missing_languages(conn, limit=args.language_limit)
+        language_result = detect_missing_languages(
+            conn,
+            limit=args.language_limit,
+            ingested_since=run_started_at,
+        )
         phase_done(
             "Detect languages",
             started_at,
@@ -666,6 +678,7 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
             limit=args.quality_limit,
             scorer_version=args.scorer_version,
             rescore=False,
+            ingested_since=run_started_at,
         )
         phase_done(
             "Score document quality",
@@ -680,7 +693,7 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
             translation_provider = OpenAITranslationClient.from_env()
             try:
                 started_at = phase_start(
-                    "Translate missing non-English tweet chunks",
+                    "Translate missing non-English chunks",
                     json_mode=args.json,
                 )
                 with connect() as conn:
@@ -693,10 +706,11 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
                         limit=args.translation_limit,
                         batch_size=args.translation_batch_size or translation_batch_size(),
                         include_noise=args.include_noise_translations,
+                        ingested_since=run_started_at,
                     )
                 translation_payload = {"status": "ok", **translation_result.__dict__}
                 phase_done(
-                    "Translate missing non-English tweet chunks",
+                    "Translate missing non-English chunks",
                     started_at,
                     json_mode=args.json,
                     detail=(
@@ -710,7 +724,7 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
                     "error": f"{type(exc).__name__}: {exc}",
                 }
                 phase_done(
-                    "Translate missing non-English tweet chunks",
+                    "Translate missing non-English chunks",
                     started_at,
                     json_mode=args.json,
                     detail=f"failed: {type(exc).__name__}",
@@ -720,9 +734,9 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
                 "status": "skipped",
                 "reason": "missing_openai_key",
             }
-            emit_progress("SKIP: Translate missing non-English tweet chunks | missing OpenAI key", json_mode=args.json)
+            emit_progress("SKIP: Translate missing non-English chunks | missing OpenAI key", json_mode=args.json)
     else:
-        emit_progress("SKIP: Translate missing non-English tweet chunks | disabled", json_mode=args.json)
+        emit_progress("SKIP: Translate missing non-English chunks | disabled", json_mode=args.json)
     started_at = phase_start("Graph sync", json_mode=args.json)
     with connect() as conn:
         graph_result = sync_age_graph(conn, progress=progress_callback(args.json))
@@ -746,6 +760,7 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
                     dimensions=args.dimensions or embedding_dimensions(),
                     batch_size=args.batch_size or embedding_batch_size(),
                     limit=args.embed_limit,
+                    ingested_since=run_started_at,
                     progress=progress_callback(args.json),
                 )
             embedding_payload = {"status": "ok", **embedding_result.__dict__}
@@ -781,6 +796,7 @@ def cmd_sync_shared_evidence(args: argparse.Namespace) -> int:
                         dimensions=args.dimensions or embedding_dimensions(),
                         batch_size=args.batch_size or embedding_batch_size(),
                         limit=args.translation_embed_limit,
+                        ingested_since=run_started_at,
                         progress=progress_callback(args.json),
                     )
                 translation_embedding_payload = {
@@ -1266,6 +1282,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help="Embedding dimensions. Current schema expects 1536.",
     )
+    embed.add_argument(
+        "--ingested-since",
+        help="Only embed chunks whose parent documents were ingested at or after this ISO timestamp.",
+    )
     embed.set_defaults(func=cmd_embed_chunks)
 
     detect = sub.add_parser("detect-languages", help="Detect document/chunk language buckets.")
@@ -1276,10 +1296,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum documents and chunks to inspect. Defaults to 10000.",
     )
     detect.add_argument("--force", action="store_true", help="Refresh existing detection metadata.")
+    detect.add_argument(
+        "--ingested-since",
+        help="Only detect documents/chunks ingested at or after this ISO timestamp.",
+    )
     detect.add_argument("--json", action="store_true", help="Print JSON output.")
     detect.set_defaults(func=cmd_detect_languages)
 
-    translate = sub.add_parser("translate-missing", help="Translate missing non-English tweet chunks.")
+    translate = sub.add_parser("translate-missing", help="Translate missing non-English chunks.")
     translate.add_argument("--target", default="en", help="Target language. Defaults to en.")
     translate.add_argument(
         "--limit",
@@ -1300,17 +1324,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     translate.add_argument(
         "--document-type",
-        default="tweet",
-        help="Document type to translate, or 'all'. Defaults to tweet.",
+        default="all",
+        help="Document type to translate, or 'all'. Defaults to all eligible types.",
     )
     translate.add_argument(
         "--language",
         action="append",
-        choices=["ko", "ja", "cjk", "mixed_ja_ko", "latin", "unknown"],
+        choices=list(LANGUAGE_BUCKETS),
         help="Language bucket to translate; can be repeated.",
     )
     translate.add_argument("--include-noise", action="store_true", help="Translate noise documents too.")
     translate.add_argument("--force", action="store_true", help="Refresh current-hash translations.")
+    translate.add_argument(
+        "--ingested-since",
+        help="Only translate chunks whose parent documents were ingested at or after this ISO timestamp.",
+    )
     translate.add_argument("--dry-run", action="store_true", help="Count eligible chunks without API calls.")
     translate.add_argument("--json", action="store_true", help="Print JSON output.")
     translate.set_defaults(func=cmd_translate_missing)
@@ -1337,6 +1365,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help="Embedding dimensions. Current schema expects 1536.",
     )
+    embed_translations.add_argument(
+        "--ingested-since",
+        help="Only embed translations whose parent documents were ingested at or after this ISO timestamp.",
+    )
     embed_translations.add_argument("--json", action="store_true", help="Print JSON output.")
     embed_translations.set_defaults(func=cmd_embed_translations)
 
@@ -1356,6 +1388,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--rescore",
         action="store_true",
         help="Append a new auto score even when this scorer version already scored the current content.",
+    )
+    score.add_argument(
+        "--ingested-since",
+        help="Only score documents ingested at or after this ISO timestamp.",
     )
     score.set_defaults(func=cmd_score_quality)
 

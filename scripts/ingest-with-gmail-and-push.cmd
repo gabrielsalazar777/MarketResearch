@@ -150,6 +150,8 @@ if errorlevel 1 (
 )
 call scripts\phase_timing.cmd end
 
+for /f %%i in ('python -c "from datetime import datetime, timezone; print(datetime.now(timezone.utc).isoformat())"') do set "RUN_STARTED_AT=%%i"
+
 call scripts\phase_timing.cmd start "Ingest local inbox"
 research-memory ingest-inbox --skip-migrate --hide-article-candidates
 if errorlevel 1 goto fail
@@ -169,7 +171,7 @@ if "%LANGUAGE_LIMIT%"=="" set "LANGUAGE_LIMIT=10000"
 echo.
 echo Detecting languages with limit %LANGUAGE_LIMIT%...
 call scripts\phase_timing.cmd start "Detect languages"
-research-memory detect-languages --limit %LANGUAGE_LIMIT%
+research-memory detect-languages --limit %LANGUAGE_LIMIT% --ingested-since "%RUN_STARTED_AT%"
 if errorlevel 1 goto fail
 call scripts\phase_timing.cmd end
 
@@ -178,7 +180,7 @@ if "%QUALITY_LIMIT%"=="" set "QUALITY_LIMIT=1000"
 echo.
 echo Scoring document quality with limit %QUALITY_LIMIT%...
 call scripts\phase_timing.cmd start "Score document quality"
-research-memory score-quality --limit %QUALITY_LIMIT%
+research-memory score-quality --limit %QUALITY_LIMIT% --ingested-since "%RUN_STARTED_AT%"
 if errorlevel 1 goto fail
 call scripts\phase_timing.cmd end
 
@@ -190,9 +192,9 @@ set "TRANSLATION_LIMIT=%RESEARCH_MEMORY_TRANSLATION_LIMIT%"
 if "%TRANSLATION_LIMIT%"=="" set "TRANSLATION_LIMIT=500"
 if "%HAS_OPENAI%"=="1" (
   echo.
-  echo Translating missing non-English tweet chunks with limit %TRANSLATION_LIMIT%...
-  call scripts\phase_timing.cmd start "Translate missing non-English tweet chunks"
-  research-memory translate-missing --limit %TRANSLATION_LIMIT%
+  echo Translating missing non-English chunks with limit %TRANSLATION_LIMIT%...
+  call scripts\phase_timing.cmd start "Translate missing non-English chunks"
+  research-memory translate-missing --limit %TRANSLATION_LIMIT% --ingested-since "%RUN_STARTED_AT%"
   if errorlevel 1 echo Translation failed; continuing after preserving completed ingestion.
   call scripts\phase_timing.cmd end
 ) else (
@@ -213,7 +215,7 @@ if "%HAS_OPENAI%"=="1" (
   echo.
   echo Embedding missing chunks with limit %EMBED_LIMIT%...
   call scripts\phase_timing.cmd start "Embed original chunks"
-  research-memory embed-chunks --limit %EMBED_LIMIT%
+  research-memory embed-chunks --limit %EMBED_LIMIT% --ingested-since "%RUN_STARTED_AT%"
   if errorlevel 1 goto fail
   call scripts\phase_timing.cmd end
 ) else (
@@ -227,7 +229,7 @@ if "%HAS_OPENAI%"=="1" (
   echo.
   echo Embedding translated chunks with limit %TRANSLATION_EMBED_LIMIT%...
   call scripts\phase_timing.cmd start "Embed translated chunks"
-  research-memory embed-translations --limit %TRANSLATION_EMBED_LIMIT%
+  research-memory embed-translations --limit %TRANSLATION_EMBED_LIMIT% --ingested-since "%RUN_STARTED_AT%"
   if errorlevel 1 echo Translation embedding failed; continuing after preserving completed ingestion.
   call scripts\phase_timing.cmd end
 )
@@ -237,14 +239,14 @@ if "%GIT_REMOTE%"=="" set "GIT_REMOTE=origin"
 set "GIT_BRANCH=%RESEARCH_MEMORY_GIT_BRANCH%"
 if "%GIT_BRANCH%"=="" set "GIT_BRANCH=main"
 echo.
-echo Committing and pushing processed files from this ingestion run...
+echo Committing and pushing shareable processed files...
 call scripts\phase_timing.cmd start "Commit and push processed evidence"
 python scripts\commit_processed_from_log.py --log "%LATEST_LOG%" --base-dir . --remote "%GIT_REMOTE%" --branch "%GIT_BRANCH%"
 if errorlevel 1 goto fail
 call scripts\phase_timing.cmd end
 
 echo.
-echo Done. Gmail sync ran first, then inbox ingestion, then processed evidence was pushed.
+echo Done. Gmail sync ran first, then inbox ingestion, then shareable processed evidence was pushed.
 echo.
 call scripts\phase_timing.cmd start "Print X Article candidates"
 research-memory article-candidates-from-log "%LATEST_LOG%"

@@ -47,6 +47,8 @@ from .translation import (
     DEFAULT_TRANSLATION_PROMPT_VERSION,
     TranslationInput,
     TranslationProvider,
+    effective_translation_prompt_version,
+    translation_mode_for_document_type,
 )
 
 
@@ -102,6 +104,7 @@ class TranslationRunResult:
     target_language: str
     prompt_version: str
     dry_run: bool = False
+    prompt_versions: Dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -883,21 +886,24 @@ def chunks_needing_embeddings(
     *,
     model: str,
     limit: int,
+    ingested_since: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT id, text
-            FROM document_chunks
-            WHERE text <> ''
+            SELECT c.id, c.text
+            FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE c.text <> ''
               AND (
-                embedding IS NULL
-                OR embedding_model IS DISTINCT FROM %s
+                c.embedding IS NULL
+                OR c.embedding_model IS DISTINCT FROM %s
               )
-            ORDER BY id
+              AND (%s::timestamptz IS NULL OR d.ingested_at >= %s)
+            ORDER BY c.id
             LIMIT %s
             """,
-            (model, limit),
+            (model, ingested_since, ingested_since, limit),
         )
         return [dict(row) for row in cur.fetchall()]
 
@@ -958,6 +964,7 @@ def embed_missing_chunks(
     dimensions: int,
     batch_size: int,
     limit: int,
+    ingested_since: Optional[datetime] = None,
     progress: Optional[Callable[[str], None]] = None,
 ) -> EmbeddingResult:
     if dimensions != 1536:
@@ -976,7 +983,12 @@ def embed_missing_chunks(
 
     while remaining > 0:
         current_limit = min(batch_size, remaining)
-        chunks = chunks_needing_embeddings(conn, model=model, limit=current_limit)
+        chunks = chunks_needing_embeddings(
+            conn,
+            model=model,
+            limit=current_limit,
+            ingested_since=ingested_since,
+        )
         if not chunks:
             break
 
@@ -1030,17 +1042,19 @@ def rows_needing_document_language(
     detector_version: str,
     limit: int,
     force: bool,
+    ingested_since: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT id, normalized_text
             FROM documents
-            WHERE %s OR metadata #>> '{language,detector_version}' IS DISTINCT FROM %s
+            WHERE (%s::timestamptz IS NULL OR ingested_at >= %s)
+              AND (%s OR metadata #>> '{language,detector_version}' IS DISTINCT FROM %s)
             ORDER BY id
             LIMIT %s
             """,
-            (force, detector_version, limit),
+            (ingested_since, ingested_since, force, detector_version, limit),
         )
         return [dict(row) for row in cur.fetchall()]
 
@@ -1051,17 +1065,20 @@ def rows_needing_chunk_language(
     detector_version: str,
     limit: int,
     force: bool,
+    ingested_since: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT id, text
-            FROM document_chunks
-            WHERE %s OR metadata #>> '{language,detector_version}' IS DISTINCT FROM %s
-            ORDER BY id
+            SELECT c.id, c.text
+            FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE (%s::timestamptz IS NULL OR d.ingested_at >= %s)
+              AND (%s OR c.metadata #>> '{language,detector_version}' IS DISTINCT FROM %s)
+            ORDER BY c.id
             LIMIT %s
             """,
-            (force, detector_version, limit),
+            (ingested_since, ingested_since, force, detector_version, limit),
         )
         return [dict(row) for row in cur.fetchall()]
 
@@ -1072,6 +1089,7 @@ def detect_missing_languages(
     limit: int = 10000,
     force: bool = False,
     detector_version: str = DETECTOR_VERSION,
+    ingested_since: Optional[datetime] = None,
 ) -> LanguageDetectionResult:
     if limit <= 0:
         raise ValueError("limit must be positive.")
@@ -1081,12 +1099,14 @@ def detect_missing_languages(
         detector_version=detector_version,
         limit=limit,
         force=force,
+        ingested_since=ingested_since,
     )
     chunks = rows_needing_chunk_language(
         conn,
         detector_version=detector_version,
         limit=limit,
         force=force,
+        ingested_since=ingested_since,
     )
     languages: Dict[str, int] = {}
     with conn.cursor() as cur:
@@ -1174,6 +1194,7 @@ def translation_candidate_rows(
     force: bool,
     document_type: Optional[str],
     languages: Iterable[str],
+    ingested_since: Optional[datetime] = None,
     provider_name: str = "openai",
 ) -> List[Dict[str, Any]]:
     language_values = list(languages)
@@ -1186,12 +1207,45 @@ def translation_candidate_rows(
                    d.id AS document_id,
                    d.document_type,
                    d.source_document_id,
+                   d.title,
+                   d.author_name,
+                   d.author_handle,
+                   d.url,
+                   d.posted_at,
                    d.metadata AS document_metadata,
+                   s.name AS source_name,
+                   c.chunk_index,
+                   cc.chunk_count,
+                   prev_chunk.text AS previous_text,
+                   next_chunk.text AS next_text,
                    cq.quality_label
             FROM document_chunks c
             JOIN documents d ON d.id = c.document_id
+            JOIN sources s ON s.id = d.source_id
+            JOIN (
+              SELECT document_id, count(*) AS chunk_count
+              FROM document_chunks
+              GROUP BY document_id
+            ) cc ON cc.document_id = d.id
+            LEFT JOIN LATERAL (
+              SELECT text
+              FROM document_chunks
+              WHERE document_id = c.document_id
+                AND chunk_index < c.chunk_index
+              ORDER BY chunk_index DESC
+              LIMIT 1
+            ) prev_chunk ON TRUE
+            LEFT JOIN LATERAL (
+              SELECT text
+              FROM document_chunks
+              WHERE document_id = c.document_id
+                AND chunk_index > c.chunk_index
+              ORDER BY chunk_index ASC
+              LIMIT 1
+            ) next_chunk ON TRUE
             LEFT JOIN document_current_quality cq ON cq.document_id = d.id
             WHERE (%s::text IS NULL OR d.document_type = %s)
+              AND (%s::timestamptz IS NULL OR d.ingested_at >= %s)
               AND (%s OR coalesce(cq.quality_label, '') <> 'noise')
               AND coalesce(
                     c.metadata #>> '{language,bucket}',
@@ -1204,6 +1258,8 @@ def translation_candidate_rows(
             (
                 document_type,
                 document_type,
+                ingested_since,
+                ingested_since,
                 include_noise,
                 language_values,
                 max(limit * 5, limit),
@@ -1215,6 +1271,11 @@ def translation_candidate_rows(
     for row in rows:
         row["source_language"] = chunk_language_from_row(row)
         row["source_text_hash"] = stable_text_hash(row["text"] or "")
+        row["translation_mode"] = translation_mode_for_document_type(row.get("document_type"))
+        row["effective_prompt_version"] = effective_translation_prompt_version(
+            prompt_version,
+            row["translation_mode"],
+        )
         if not force and translation_exists_for_hash(
             conn,
             chunk_id=int(row["chunk_id"]),
@@ -1222,7 +1283,7 @@ def translation_candidate_rows(
             target_language=target_language,
             provider_name=provider_name,
             model=model,
-            prompt_version=prompt_version,
+            prompt_version=row["effective_prompt_version"],
         ):
             continue
         candidates.append(row)
@@ -1291,8 +1352,9 @@ def translate_missing_chunks(
     batch_size: int = 20,
     include_noise: bool = False,
     force: bool = False,
-    document_type: Optional[str] = "tweet",
+    document_type: Optional[str] = None,
     languages: Iterable[str] = TRANSLATABLE_LANGUAGE_BUCKETS,
+    ingested_since: Optional[datetime] = None,
     dry_run: bool = False,
 ) -> TranslationRunResult:
     if limit <= 0:
@@ -1312,8 +1374,13 @@ def translate_missing_chunks(
         force=force,
         document_type=document_type,
         languages=languages,
+        ingested_since=ingested_since,
     )
     if dry_run:
+        prompt_versions = {}
+        for row in candidates:
+            effective_prompt_version = str(row["effective_prompt_version"])
+            prompt_versions[effective_prompt_version] = prompt_versions.get(effective_prompt_version, 0) + 1
         return TranslationRunResult(
             chunks_seen=len(candidates),
             chunks_translated=0,
@@ -1325,6 +1392,7 @@ def translate_missing_chunks(
             target_language=target_language,
             prompt_version=prompt_version,
             dry_run=True,
+            prompt_versions=prompt_versions,
         )
 
     chunks_translated = 0
@@ -1332,52 +1400,75 @@ def translate_missing_chunks(
     input_tokens = 0
     output_tokens = 0
     total_tokens = 0
-    for offset in range(0, len(candidates), batch_size):
-        batch_rows = candidates[offset : offset + batch_size]
-        inputs = [
-            TranslationInput(
-                id=str(row["chunk_id"]),
-                text=row["text"],
-                source_language=row["source_language"],
-            )
-            for row in batch_rows
-        ]
-        batch = provider.translate_texts(
-            inputs,
-            target_language=target_language,
-            model=model,
-            prompt_version=prompt_version,
-        )
-        rows_by_id = {str(row["chunk_id"]): row for row in batch_rows}
-        output_ids = {output.id for output in batch.translations}
-        if output_ids != set(rows_by_id):
-            raise RuntimeError("Translation provider returned an unexpected chunk id set.")
-        for output in batch.translations:
-            row = rows_by_id[output.id]
-            upsert_chunk_translation(
-                conn,
-                chunk_id=int(row["chunk_id"]),
-                source_text_hash=row["source_text_hash"],
-                source_language=row["source_language"],
+    prompt_versions: Dict[str, int] = {}
+    grouped_candidates: Dict[tuple[str, str], List[Dict[str, Any]]] = {}
+    for row in candidates:
+        key = (str(row["translation_mode"]), str(row["effective_prompt_version"]))
+        grouped_candidates.setdefault(key, []).append(row)
+
+    for (translation_mode, effective_prompt_version), group_rows in grouped_candidates.items():
+        for offset in range(0, len(group_rows), batch_size):
+            batch_rows = group_rows[offset : offset + batch_size]
+            inputs = [
+                TranslationInput(
+                    id=str(row["chunk_id"]),
+                    text=row["text"],
+                    source_language=row["source_language"],
+                    document_type=row["document_type"],
+                    title=row.get("title"),
+                    source_document_id=row.get("source_document_id"),
+                    chunk_index=int(row["chunk_index"]) if row.get("chunk_index") is not None else None,
+                    chunk_count=int(row["chunk_count"]) if row.get("chunk_count") is not None else None,
+                    previous_text=row.get("previous_text") if translation_mode == "context" else None,
+                    next_text=row.get("next_text") if translation_mode == "context" else None,
+                )
+                for row in batch_rows
+            ]
+            batch = provider.translate_texts(
+                inputs,
                 target_language=target_language,
-                translated_text=output.translated_text,
-                provider_name="openai",
                 model=model,
-                prompt_version=prompt_version,
-                confidence=output.confidence,
-                metadata={
-                    "document_id": int(row["document_id"]),
-                    "source_document_id": row["source_document_id"],
-                    "quality_label": row.get("quality_label"),
-                    "notes": output.notes,
-                },
+                prompt_version=effective_prompt_version,
             )
-            chunks_translated += 1
-        conn.commit()
-        batches += 1
-        input_tokens += batch.usage.input_tokens
-        output_tokens += batch.usage.output_tokens
-        total_tokens += batch.usage.total_tokens
+            rows_by_id = {str(row["chunk_id"]): row for row in batch_rows}
+            output_ids = {output.id for output in batch.translations}
+            if output_ids != set(rows_by_id):
+                raise RuntimeError("Translation provider returned an unexpected chunk id set.")
+            for output in batch.translations:
+                row = rows_by_id[output.id]
+                upsert_chunk_translation(
+                    conn,
+                    chunk_id=int(row["chunk_id"]),
+                    source_text_hash=row["source_text_hash"],
+                    source_language=row["source_language"],
+                    target_language=target_language,
+                    translated_text=output.translated_text,
+                    provider_name="openai",
+                    model=model,
+                    prompt_version=effective_prompt_version,
+                    confidence=output.confidence,
+                    metadata={
+                        "document_id": int(row["document_id"]),
+                        "source_document_id": row["source_document_id"],
+                        "document_type": row.get("document_type"),
+                        "title": row.get("title"),
+                        "chunk_index": row.get("chunk_index"),
+                        "chunk_count": row.get("chunk_count"),
+                        "quality_label": row.get("quality_label"),
+                        "translation_mode": translation_mode,
+                        "requested_prompt_version": prompt_version,
+                        "notes": output.notes,
+                    },
+                )
+                chunks_translated += 1
+                prompt_versions[effective_prompt_version] = (
+                    prompt_versions.get(effective_prompt_version, 0) + 1
+                )
+            conn.commit()
+            batches += 1
+            input_tokens += batch.usage.input_tokens
+            output_tokens += batch.usage.output_tokens
+            total_tokens += batch.usage.total_tokens
 
     return TranslationRunResult(
         chunks_seen=len(candidates),
@@ -1389,6 +1480,7 @@ def translate_missing_chunks(
         model=model,
         target_language=target_language,
         prompt_version=prompt_version,
+        prompt_versions=prompt_versions,
     )
 
 
@@ -1398,22 +1490,26 @@ def translations_needing_embeddings(
     target_language: str,
     embedding_model: str,
     limit: int,
+    ingested_since: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT ct.id, ct.translated_text
             FROM chunk_translations ct
+            JOIN document_chunks c ON c.id = ct.chunk_id
+            JOIN documents d ON d.id = c.document_id
             LEFT JOIN chunk_translation_embeddings cte
               ON cte.translation_id = ct.id
              AND cte.embedding_model = %s
             WHERE ct.target_language = %s
               AND ct.translated_text <> ''
               AND cte.id IS NULL
+              AND (%s::timestamptz IS NULL OR d.ingested_at >= %s)
             ORDER BY ct.id
             LIMIT %s
             """,
-            (embedding_model, target_language, limit),
+            (embedding_model, target_language, ingested_since, ingested_since, limit),
         )
         return [dict(row) for row in cur.fetchall()]
 
@@ -1481,6 +1577,7 @@ def embed_missing_translations(
     dimensions: int,
     batch_size: int,
     limit: int,
+    ingested_since: Optional[datetime] = None,
     progress: Optional[Callable[[str], None]] = None,
 ) -> TranslationEmbeddingResult:
     if dimensions != 1536:
@@ -1504,6 +1601,7 @@ def embed_missing_translations(
             target_language=target_language,
             embedding_model=model,
             limit=current_limit,
+            ingested_since=ingested_since,
         )
         if not translations:
             break
@@ -1596,6 +1694,7 @@ def documents_needing_auto_quality(
     scorer_version: str,
     limit: int,
     rescore: bool = False,
+    ingested_since: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
     if limit <= 0:
         raise ValueError("limit must be positive.")
@@ -1605,7 +1704,8 @@ def documents_needing_auto_quality(
             SELECT d.*, count(em.id) AS mention_count
             FROM documents d
             LEFT JOIN entity_mentions em ON em.document_id = d.id
-            WHERE (%s OR NOT EXISTS (
+            WHERE (%s::timestamptz IS NULL OR d.ingested_at >= %s)
+              AND (%s OR NOT EXISTS (
               SELECT 1
               FROM document_quality_events q
               WHERE q.document_id = d.id
@@ -1617,7 +1717,7 @@ def documents_needing_auto_quality(
             ORDER BY d.id
             LIMIT %s
             """,
-            (rescore, scorer_version, limit),
+            (ingested_since, ingested_since, rescore, scorer_version, limit),
         )
         return [dict(row) for row in cur.fetchall()]
 
@@ -1628,12 +1728,14 @@ def score_documents_quality(
     limit: int = 1000,
     scorer_version: str = DEFAULT_SCORER_VERSION,
     rescore: bool = False,
+    ingested_since: Optional[datetime] = None,
 ) -> QualityScoringResult:
     documents = documents_needing_auto_quality(
         conn,
         scorer_version=scorer_version,
         limit=limit,
         rescore=rescore,
+        ingested_since=ingested_since,
     )
     labels: Dict[str, int] = {}
     inserted = 0

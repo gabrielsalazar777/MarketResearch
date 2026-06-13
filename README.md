@@ -80,6 +80,7 @@ The script will:
 - move failed files to `data/failed/` with an error note;
 - print `START` / `DONE` timing lines for each major phase so slow runs can be diagnosed;
 - score document quality;
+- detect non-English chunks from the current ingestion run and cache English translations when `OPENAI_KEY` or `OPENAI_API_KEY` is configured;
 - sync the graph projection;
 - embed missing chunks if `OPENAI_KEY` or `OPENAI_API_KEY` is configured.
 
@@ -91,7 +92,30 @@ Create `.env` and add one line:
 OPENAI_KEY=sk-...
 ```
 
-The `.env` file is local and gitignored. Without this key, ingestion and quality scoring still work; only embeddings and hybrid semantic search are skipped.
+The `.env` file is local and gitignored. Without this key, ingestion and quality scoring still work; only translations, embeddings, and hybrid semantic search are skipped.
+
+### Translation Behavior
+
+Original source text remains canonical. English translations are cached as derived chunk records and can be embedded for English search over non-English evidence.
+
+The one-click ingestion and shared-sync flows translate eligible non-English chunks from the current run automatically when an OpenAI key exists. They do not backfill older corpus rows unless you run the CLI manually without a run cutoff.
+
+- tweets use the short-form market-tweet translation prompt;
+- articles, exported X Articles, PDFs, and newsletters use context-aware chunk translation with document metadata plus the previous and next chunk supplied as context;
+- French, Korean, Japanese, CJK-only, and mixed Japanese/Korean buckets are eligible by default;
+- non-English buckets require at least five language-specific word/signals in the same language before a chunk is eligible;
+- English/ordinary Latin text is not translated by default.
+
+Manual examples:
+
+```bash
+research-memory detect-languages --force
+research-memory translate-missing --limit 500
+research-memory translate-missing --ingested-since 2026-06-13T15:38:00+00:00 --limit 500
+research-memory translate-missing --document-type tweet --limit 500
+research-memory translate-missing --document-type x_article --language fr --limit 50
+research-memory embed-translations --limit 500
+```
 
 ### Optional Gmail Newsletter Sync
 
@@ -133,6 +157,8 @@ Windows:
 
 Use `ingest.command` or `ingest.cmd` when you only want to ingest files already in the inbox. The Gmail one-click scripts ask how many days back to query and default to 2 days when you press Return. Override defaults with `RESEARCH_MEMORY_GMAIL_DAYS`, `RESEARCH_MEMORY_GMAIL_QUERY`, and `RESEARCH_MEMORY_GMAIL_MAX_RESULTS`.
 
+The optional `ingest-with-gmail-and-push.command` and `ingest-with-gmail-and-push.cmd` scripts also commit and push shareable processed evidence. They include successful artifacts from the current ingest log plus any untracked, non-ignored files already under `data/processed/`, so a previously interrupted run can still share its processed tweets, articles, PDFs, or newsletters on the next push run.
+
 ### Shared Evidence Sync
 
 Gabe can share sanitized processed evidence through git without sharing one cloud database. Each person keeps their own local Postgres database.
@@ -161,6 +187,7 @@ The sync command:
 - also skips duplicate content already seen under a different processed path;
 - ingests supported processed tweets, articles, PDFs, and structured newsletter Markdown;
 - quality-scores newly unscored documents;
+- translates missing non-English chunks when `OPENAI_KEY` or `OPENAI_API_KEY` exists;
 - embeds missing chunks when `OPENAI_KEY` or `OPENAI_API_KEY` exists.
 
 Local sync state is stored in `data/shared-sync-state.json` and is intentionally not committed.

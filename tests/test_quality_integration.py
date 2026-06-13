@@ -38,6 +38,7 @@ from research_memory.theme_exchange import (
     theme_pack_from_db,
 )
 from research_memory.translation import TranslationBatch, TranslationOutput, TranslationUsage
+from research_memory.translation import CONTEXT_TRANSLATION_PROMPT_VERSION
 
 
 @pytest.fixture
@@ -175,9 +176,13 @@ class FakeTranslationProvider:
     def __init__(self, translated_text: str = "Memory demand is improving.") -> None:
         self.translated_text = translated_text
         self.calls = 0
+        self.items_by_call = []
+        self.prompt_versions = []
 
     def translate_texts(self, items, *, target_language: str, model: str, prompt_version: str):
         self.calls += 1
+        self.items_by_call.append(list(items))
+        self.prompt_versions.append(prompt_version)
         return TranslationBatch(
             translations=[
                 TranslationOutput(
@@ -327,6 +332,123 @@ def test_translation_eligibility_skips_noise_by_default(pg_conn):
     with pg_conn.cursor() as cur:
         cur.execute("SELECT chunk_id FROM chunk_translations")
         assert int(cur.fetchone()["chunk_id"]) == chunk_id_for_document(pg_conn, normal_id)
+
+
+def test_context_translation_for_non_tweet_chunks_uses_sibling_context(pg_conn):
+    document_id = insert_test_document(
+        pg_conn,
+        text=(
+            "Ceci est une note sur les semi-conducteurs.\n\n"
+            "La demande de mémoire augmente fortement pour les accélérateurs AI.\n\n"
+            "Suppliers monitor available capacity."
+        ),
+        source_document_id="french-article",
+        posted_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        document_type="article_markdown",
+        title="Article français sur la mémoire",
+        chunks=[
+            "Ceci est une note sur les semi-conducteurs.",
+            "La demande de mémoire augmente fortement pour les accélérateurs AI.",
+            "Suppliers monitor available capacity.",
+        ],
+        quality_label="normal",
+    )
+
+    detect_missing_languages(pg_conn, force=True)
+    provider = FakeTranslationProvider("Memory demand is increasing sharply.")
+    result = translate_missing_chunks(
+        pg_conn,
+        provider=provider,
+        model="fake-translator",
+        limit=10,
+        batch_size=10,
+    )
+
+    assert result.chunks_translated == 1
+    assert provider.prompt_versions == [CONTEXT_TRANSLATION_PROMPT_VERSION]
+    middle = [
+        item
+        for item in provider.items_by_call[0]
+        if item.text == "La demande de mémoire augmente fortement pour les accélérateurs AI."
+    ][0]
+    assert middle.document_type == "article_markdown"
+    assert middle.title == "Article français sur la mémoire"
+    assert middle.chunk_index == 1
+    assert middle.chunk_count == 3
+    assert middle.previous_text == "Ceci est une note sur les semi-conducteurs."
+    assert middle.next_text == "Suppliers monitor available capacity."
+
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT DISTINCT prompt_version, ct.metadata->>'translation_mode' AS mode
+            FROM chunk_translations ct
+            JOIN document_chunks c ON c.id = ct.chunk_id
+            WHERE c.document_id = %s
+            """,
+            (document_id,),
+        )
+        rows = cur.fetchall()
+    assert rows == [
+        {
+            "prompt_version": CONTEXT_TRANSLATION_PROMPT_VERSION,
+            "mode": "context",
+        }
+    ]
+
+
+def test_ingested_since_limits_detection_and_translation_to_new_documents(pg_conn):
+    cutoff = datetime(2026, 5, 21, tzinfo=timezone.utc)
+    old_id = insert_test_document(
+        pg_conn,
+        text="Ceci est une ancienne note sur les semi-conducteurs.",
+        source_document_id="old-french",
+        posted_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        quality_label="normal",
+    )
+    new_id = insert_test_document(
+        pg_conn,
+        text="Ceci est une nouvelle note sur la demande de mémoire.",
+        source_document_id="new-french",
+        posted_at=datetime(2026, 5, 22, tzinfo=timezone.utc),
+        quality_label="normal",
+    )
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            "UPDATE documents SET ingested_at = %s WHERE id = %s",
+            (datetime(2026, 5, 20, tzinfo=timezone.utc), old_id),
+        )
+        cur.execute(
+            "UPDATE documents SET ingested_at = %s WHERE id = %s",
+            (datetime(2026, 5, 22, tzinfo=timezone.utc), new_id),
+        )
+    pg_conn.commit()
+
+    detection = detect_missing_languages(pg_conn, force=True, ingested_since=cutoff)
+    result = translate_missing_chunks(
+        pg_conn,
+        provider=FakeTranslationProvider("This is a new note about memory demand."),
+        model="fake-translator",
+        prompt_version="test_prompt",
+        limit=10,
+        batch_size=5,
+        ingested_since=cutoff,
+    )
+
+    assert detection.documents_updated == 1
+    assert detection.chunks_updated == 1
+    assert result.chunks_translated == 1
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT c.document_id
+            FROM chunk_translations ct
+            JOIN document_chunks c ON c.id = ct.chunk_id
+            ORDER BY ct.id
+            """
+        )
+        translated_document_ids = [int(row["document_id"]) for row in cur.fetchall()]
+    assert translated_document_ids == [new_id]
 
 
 def test_search_matches_translated_text_and_returns_original(pg_conn):

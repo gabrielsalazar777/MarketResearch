@@ -125,6 +125,13 @@ if ! research-memory sync-gmail-newsletters \
 fi
 phase_end
 
+RUN_STARTED_AT="$(python - <<'PY'
+from datetime import datetime, timezone
+
+print(datetime.now(timezone.utc).isoformat())
+PY
+)"
+
 phase_start "Ingest local inbox"
 research-memory ingest-inbox --skip-migrate --hide-article-candidates
 phase_end
@@ -138,13 +145,13 @@ phase_end
 LANGUAGE_LIMIT="${RESEARCH_MEMORY_LANGUAGE_LIMIT:-10000}"
 echo "Detecting languages with limit ${LANGUAGE_LIMIT}..."
 phase_start "Detect languages"
-research-memory detect-languages --limit "$LANGUAGE_LIMIT"
+research-memory detect-languages --limit "$LANGUAGE_LIMIT" --ingested-since "$RUN_STARTED_AT"
 phase_end
 
 QUALITY_LIMIT="${RESEARCH_MEMORY_QUALITY_LIMIT:-1000}"
 echo "Scoring document quality with limit ${QUALITY_LIMIT}..."
 phase_start "Score document quality"
-research-memory score-quality --limit "$QUALITY_LIMIT"
+research-memory score-quality --limit "$QUALITY_LIMIT" --ingested-since "$RUN_STARTED_AT"
 phase_end
 
 HAS_OPENAI=0
@@ -159,9 +166,9 @@ fi
 
 TRANSLATION_LIMIT="${RESEARCH_MEMORY_TRANSLATION_LIMIT:-500}"
 if [ "$HAS_OPENAI" = "1" ]; then
-  echo "Translating missing non-English tweet chunks with limit ${TRANSLATION_LIMIT}..."
-  phase_start "Translate missing non-English tweet chunks"
-  if ! research-memory translate-missing --limit "$TRANSLATION_LIMIT"; then
+  echo "Translating missing non-English chunks with limit ${TRANSLATION_LIMIT}..."
+  phase_start "Translate missing non-English chunks"
+  if ! research-memory translate-missing --limit "$TRANSLATION_LIMIT" --ingested-since "$RUN_STARTED_AT"; then
     echo "Translation failed; continuing after preserving completed ingestion."
   fi
   phase_end
@@ -179,7 +186,7 @@ EMBED_LIMIT="${RESEARCH_MEMORY_EMBED_LIMIT:-500}"
 if [ "$HAS_OPENAI" = "1" ]; then
   echo "Embedding missing chunks with limit ${EMBED_LIMIT}..."
   phase_start "Embed original chunks"
-  research-memory embed-chunks --limit "$EMBED_LIMIT"
+  research-memory embed-chunks --limit "$EMBED_LIMIT" --ingested-since "$RUN_STARTED_AT"
   phase_end
 else
   echo ""
@@ -190,14 +197,14 @@ TRANSLATION_EMBED_LIMIT="${RESEARCH_MEMORY_TRANSLATION_EMBED_LIMIT:-500}"
 if [ "$HAS_OPENAI" = "1" ]; then
   echo "Embedding translated chunks with limit ${TRANSLATION_EMBED_LIMIT}..."
   phase_start "Embed translated chunks"
-  if ! research-memory embed-translations --limit "$TRANSLATION_EMBED_LIMIT"; then
+  if ! research-memory embed-translations --limit "$TRANSLATION_EMBED_LIMIT" --ingested-since "$RUN_STARTED_AT"; then
     echo "Translation embedding failed; continuing after preserving completed ingestion."
   fi
   phase_end
 fi
 
 echo ""
-echo "Committing and pushing processed files from this ingestion run..."
+echo "Committing and pushing shareable processed files..."
 phase_start "Commit and push processed evidence"
 python scripts/commit_processed_from_log.py \
   --log "$LATEST_LOG" \
@@ -207,7 +214,7 @@ python scripts/commit_processed_from_log.py \
 phase_end
 
 echo ""
-echo "Done. Gmail sync ran first, then inbox ingestion, then processed evidence was pushed."
+echo "Done. Gmail sync ran first, then inbox ingestion, then shareable processed evidence was pushed."
 echo ""
 phase_start "Print X Article candidates"
 research-memory article-candidates-from-log "$LATEST_LOG"

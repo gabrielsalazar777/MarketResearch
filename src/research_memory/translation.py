@@ -7,12 +7,15 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Dict, List, Protocol
+from typing import Any, Dict, List, Optional, Protocol
 
 from .config import openai_api_key
 
 OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
-DEFAULT_TRANSLATION_PROMPT_VERSION = "finance_tweet_translation_v2"
+AUTO_TRANSLATION_PROMPT_VERSION = "auto"
+TWEET_TRANSLATION_PROMPT_VERSION = "finance_tweet_translation_v2"
+CONTEXT_TRANSLATION_PROMPT_VERSION = "market_evidence_context_translation_v1"
+DEFAULT_TRANSLATION_PROMPT_VERSION = AUTO_TRANSLATION_PROMPT_VERSION
 
 
 @dataclass(frozen=True)
@@ -20,6 +23,17 @@ class TranslationInput:
     id: str
     text: str
     source_language: str
+    document_type: str = "tweet"
+    title: Optional[str] = None
+    source_document_id: Optional[str] = None
+    chunk_index: Optional[int] = None
+    chunk_count: Optional[int] = None
+    previous_text: Optional[str] = None
+    next_text: Optional[str] = None
+
+    @property
+    def is_tweet(self) -> bool:
+        return self.document_type == "tweet"
 
 
 @dataclass(frozen=True)
@@ -55,6 +69,70 @@ class TranslationProvider(Protocol):
         prompt_version: str,
     ) -> TranslationBatch:
         """Return translations in the same logical id space as input items."""
+
+
+def translation_mode_for_document_type(document_type: str | None) -> str:
+    return "tweet" if document_type == "tweet" else "context"
+
+
+def effective_translation_prompt_version(prompt_version: str, translation_mode: str) -> str:
+    if prompt_version != AUTO_TRANSLATION_PROMPT_VERSION:
+        return prompt_version
+    if translation_mode == "tweet":
+        return TWEET_TRANSLATION_PROMPT_VERSION
+    return CONTEXT_TRANSLATION_PROMPT_VERSION
+
+
+def short_form_translation_prompt() -> str:
+    return (
+        "You translate non-English finance and market tweets into English. Return JSON only. "
+        "Every natural-language phrase from the source text must be translated into English. "
+        "Do not leave source-language sentences untranslated unless the phrase is a proper "
+        "noun, ticker, company/product/person name, @handle, URL, or cashtag. Translate "
+        "faithfully without summarizing, interpreting, adding investment advice, or removing "
+        "uncertainty. Preserve cashtags, tickers, proper names, @handles, URLs, numbers, "
+        "dates, percentages, units, and market slang as literally as possible."
+    )
+
+
+def context_translation_prompt() -> str:
+    return (
+        "You translate non-English market research evidence chunks into English. Return JSON "
+        "only. Each item has a target text chunk and may include title, document type, source "
+        "id, previous chunk, and next chunk. Use surrounding context only to resolve pronouns, "
+        "abbreviations, section references, and domain terminology. Translate only the target "
+        "text field; do not translate the surrounding context as part of the output. Do not "
+        "summarize, interpret, add investment advice, omit uncertainty, or rewrite the author's "
+        "meaning. Preserve cashtags, tickers, proper names, @handles, URLs, numbers, dates, "
+        "percentages, units, bullets, arrows, and market terminology as literally as possible."
+    )
+
+
+def system_prompt_for_items(items: List[TranslationInput]) -> str:
+    if items and all(item.is_tweet for item in items):
+        return short_form_translation_prompt()
+    return context_translation_prompt()
+
+
+def input_payload_for_item(item: TranslationInput) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "id": item.id,
+        "source_language": item.source_language,
+        "text": item.text,
+    }
+    if not item.is_tweet:
+        payload.update(
+            {
+                "document_type": item.document_type,
+                "title": item.title,
+                "source_document_id": item.source_document_id,
+                "chunk_index": item.chunk_index,
+                "chunk_count": item.chunk_count,
+                "previous_chunk_context": item.previous_text,
+                "next_chunk_context": item.next_text,
+            }
+        )
+    return payload
 
 
 def translation_response_schema() -> Dict[str, Any]:
@@ -216,18 +294,7 @@ class OpenAITranslationClient:
             "input": [
                 {
                     "role": "system",
-                    "content": (
-                        "You translate Japanese, Korean, Chinese/CJK, or mixed-language "
-                        "finance and market tweets into English. Return JSON only. "
-                        "Every natural-language phrase from the source text must be "
-                        "translated into English. Do not leave Japanese, Korean, or "
-                        "Chinese/CJK sentences untranslated unless the phrase is a proper "
-                        "noun, ticker, company/product/person name, @handle, URL, or "
-                        "cashtag. Translate faithfully without summarizing, interpreting, "
-                        "adding investment advice, or removing uncertainty. Preserve "
-                        "cashtags, tickers, proper names, @handles, URLs, numbers, dates, "
-                        "percentages, units, and market slang as literally as possible."
-                    ),
+                    "content": system_prompt_for_items(items),
                 },
                 {
                     "role": "user",
@@ -235,14 +302,7 @@ class OpenAITranslationClient:
                         {
                             "target_language": target_language,
                             "prompt_version": prompt_version,
-                            "items": [
-                                {
-                                    "id": item.id,
-                                    "source_language": item.source_language,
-                                    "text": item.text,
-                                }
-                                for item in items
-                            ],
+                            "items": [input_payload_for_item(item) for item in items],
                         },
                         ensure_ascii=False,
                     ),

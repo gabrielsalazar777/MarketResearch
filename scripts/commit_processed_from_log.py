@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Commit and push processed evidence files from one inbox ingestion log."""
+"""Commit and push shareable processed evidence files."""
 
 from __future__ import annotations
 
@@ -70,6 +70,52 @@ def processed_paths_from_log(log_path: Path, base_dir: Path, repo_dir: Path) -> 
     return paths
 
 
+def untracked_processed_paths(base_dir: Path, repo_dir: Path) -> list[Path]:
+    """Return untracked, non-ignored files under data/processed."""
+    processed_root = (base_dir / "data" / "processed").resolve()
+    if not processed_root.exists():
+        return []
+    processed_repo_path = processed_root.relative_to(repo_dir.resolve()).as_posix()
+    output = run_git(
+        repo_dir,
+        ["ls-files", "--others", "--exclude-standard", "--", processed_repo_path],
+        capture=True,
+    )
+    paths: list[Path] = []
+    for line in output.splitlines():
+        repo_path = Path(line)
+        absolute = (repo_dir / repo_path).resolve()
+        if absolute.is_file() and is_relative_to(absolute, processed_root):
+            paths.append(repo_path)
+    return paths
+
+
+def merge_paths(*path_groups: list[Path]) -> list[Path]:
+    paths: list[Path] = []
+    seen = set()
+    for group in path_groups:
+        for path in group:
+            key = path.as_posix()
+            if key in seen:
+                continue
+            seen.add(key)
+            paths.append(path)
+    return paths
+
+
+def paths_with_pending_changes(repo_dir: Path, paths: list[Path]) -> list[Path]:
+    pending: list[Path] = []
+    for path in paths:
+        status = run_git(
+            repo_dir,
+            ["status", "--porcelain", "--", path.as_posix()],
+            capture=True,
+        )
+        if status:
+            pending.append(path)
+    return pending
+
+
 def ensure_branch(repo_dir: Path, branch: str) -> None:
     current = run_git(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"], capture=True)
     if current != branch:
@@ -113,7 +159,7 @@ def commit_and_push(
     dry_run: bool = False,
 ) -> int:
     if not paths:
-        print("No processed evidence files were created by this ingestion run.")
+        print("No processed evidence files are ready to share.")
         return 0
 
     print("Processed evidence files to share:")
@@ -145,6 +191,11 @@ def main() -> int:
     parser.add_argument("--remote", default="origin", help="Git remote to push.")
     parser.add_argument("--branch", default="main", help="Git branch to push.")
     parser.add_argument("--message", help="Commit message.")
+    parser.add_argument(
+        "--skip-untracked-processed",
+        action="store_true",
+        help="Only share files listed in the ingest log; do not sweep untracked data/processed files.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="List files without committing.")
     args = parser.parse_args()
 
@@ -153,7 +204,9 @@ def main() -> int:
     if not log_path.is_absolute():
         log_path = base_dir / log_path
     repo_dir = repo_root_for(base_dir)
-    paths = processed_paths_from_log(log_path.resolve(), base_dir, repo_dir)
+    log_paths = processed_paths_from_log(log_path.resolve(), base_dir, repo_dir)
+    extra_paths = [] if args.skip_untracked_processed else untracked_processed_paths(base_dir, repo_dir)
+    paths = paths_with_pending_changes(repo_dir, merge_paths(log_paths, extra_paths))
     message = args.message or default_commit_message(paths)
     try:
         return commit_and_push(
