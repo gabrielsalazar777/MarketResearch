@@ -1,6 +1,6 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0.."
 call scripts\phase_timing.cmd init
 
 echo Research Memory shared evidence sync

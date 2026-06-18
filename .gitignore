@@ -1,0 +1,31 @@
+# Local configuration and credentials
+.env
+.env.*
+.env.example
+secrets/
+
+# Local research corpus and generated evidence
+inbox/
+data/
+shared/
+
+# Internal agent notes
+agents/
+AGENTS.md
+
+# Python and test artifacts
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS and editor noise
+.DS_Store
+*.swp
+*.swo
+
+# Logs
+*.log

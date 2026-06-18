@@ -136,14 +136,14 @@ def test_sync_shared_processed_evidence_initializes_from_all_tracked_files(
     result = shared_sync.sync_shared_processed_evidence(
         FakeConnection(),
         repo_dir=tmp_path,
-        base_dir=tmp_path / "research-memory",
+        base_dir=tmp_path,
         skip_pull=True,
         runner=runner,
     )
 
     assert result.files_ingested == 1
     assert result.candidate_files == 1
-    assert (tmp_path / "research-memory" / "data" / "shared-sync-state.json").exists()
+    assert (tmp_path / "data" / "shared-sync-state.json").exists()
 
 
 def test_sync_shared_processed_evidence_uses_git_diff_after_pull(tmp_path: Path, monkeypatch):
@@ -151,7 +151,7 @@ def test_sync_shared_processed_evidence_uses_git_diff_after_pull(tmp_path: Path,
     absolute_path = tmp_path / relative_path
     absolute_path.parent.mkdir(parents=True)
     absolute_path.write_text("# Article\n\nBody", encoding="utf-8")
-    state_path = tmp_path / "research-memory" / "data" / "shared-sync-state.json"
+    state_path = tmp_path / "data" / "shared-sync-state.json"
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.write_text('{"files": {}}', encoding="utf-8")
     runner = FakeGitRunner(changed_paths=[relative_path.as_posix()])
@@ -172,7 +172,7 @@ def test_sync_shared_processed_evidence_uses_git_diff_after_pull(tmp_path: Path,
     result = shared_sync.sync_shared_processed_evidence(
         FakeConnection(),
         repo_dir=tmp_path,
-        base_dir=tmp_path / "research-memory",
+        base_dir=tmp_path,
         runner=runner,
     )
 
@@ -212,7 +212,7 @@ def test_sync_shared_processed_evidence_ingests_newsletter_markdown(
     result = shared_sync.sync_shared_processed_evidence(
         FakeConnection(),
         repo_dir=tmp_path,
-        base_dir=tmp_path / "research-memory",
+        base_dir=tmp_path,
         skip_pull=True,
         runner=runner,
     )
@@ -255,7 +255,7 @@ def test_sync_shared_processed_evidence_ingests_x_article_markdown(
     result = shared_sync.sync_shared_processed_evidence(
         FakeConnection(),
         repo_dir=tmp_path,
-        base_dir=tmp_path / "research-memory",
+        base_dir=tmp_path,
         skip_pull=True,
         runner=runner,
     )
@@ -290,7 +290,7 @@ def test_sync_shared_processed_evidence_can_include_local_untracked_files(
     result = shared_sync.sync_shared_processed_evidence(
         FakeConnection(),
         repo_dir=tmp_path,
-        base_dir=tmp_path / "research-memory",
+        base_dir=tmp_path,
         skip_pull=True,
         all_files=True,
         include_untracked=True,

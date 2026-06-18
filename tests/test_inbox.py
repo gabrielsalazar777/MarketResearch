@@ -3,7 +3,7 @@ from email.message import EmailMessage
 import json
 
 import research_memory.inbox as inbox_module
-from research_memory.inbox import ensure_inbox_dirs, unique_destination
+from research_memory.inbox import ensure_inbox_dirs, ensure_personal_inbox_dirs, unique_destination
 from research_memory.store import IngestionResult
 
 
@@ -22,6 +22,16 @@ def test_ensure_inbox_dirs_creates_local_staging_tree(tmp_path: Path):
     assert (tmp_path / "data" / "failed" / "articles").is_dir()
     assert (tmp_path / "data" / "failed" / "pdfs").is_dir()
     assert (tmp_path / "data" / "failed" / "newsletters").is_dir()
+    assert (tmp_path / "data" / "logs").is_dir()
+
+
+def test_ensure_personal_inbox_dirs_creates_local_only_staging_tree(tmp_path: Path):
+    ensure_personal_inbox_dirs(tmp_path)
+
+    for folder in ("tweets", "articles", "pdfs", "newsletters"):
+        assert (tmp_path / "inbox" / "personal" / folder).is_dir()
+        assert (tmp_path / "data" / "processed" / "personal" / folder).is_dir()
+        assert (tmp_path / "data" / "failed" / "personal" / folder).is_dir()
     assert (tmp_path / "data" / "logs").is_dir()
 
 
@@ -170,4 +180,37 @@ def test_ingest_inbox_converts_x_article_json_to_processed_markdown(
     assert result.files_succeeded == 1
     assert result.results[0].status == "processed:x_article"
     assert processed_path.suffix == ".md"
+    assert not source.exists()
+
+
+def test_ingest_personal_inbox_moves_pdf_to_personal_processed(
+    tmp_path: Path,
+    monkeypatch,
+):
+    ensure_personal_inbox_dirs(tmp_path)
+    source = tmp_path / "inbox" / "personal" / "pdfs" / "sample.pdf"
+    source.write_bytes(b"%PDF-1.4 sample")
+
+    def fake_ingest_pdf_file(_conn, path):
+        assert path == source
+        return IngestionResult(
+            run_id="run",
+            documents_seen=1,
+            documents_inserted=1,
+            documents_updated=0,
+            mentions_created=2,
+            entities_seen=2,
+        )
+
+    monkeypatch.setattr(inbox_module, "ingest_pdf_file", fake_ingest_pdf_file)
+
+    result = inbox_module.ingest_personal_inbox(object(), tmp_path)
+    processed_path = Path(result.results[0].destination_path)
+
+    assert result.files_succeeded == 1
+    assert result.results[0].status == "processed:pdf"
+    assert result.results[0].mentions_created == 2
+    assert processed_path.parent == tmp_path / "data" / "processed" / "personal" / "pdfs"
+    assert processed_path.name.endswith("-sample.pdf")
+    assert "ingest-personal-inbox-" in result.log_path
     assert not source.exists()

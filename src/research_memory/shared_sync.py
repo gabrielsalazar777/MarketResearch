@@ -168,9 +168,9 @@ def file_sha256(path: Path) -> str:
 
 def processed_file_kind(relative_path: Path, absolute_path: Optional[Path] = None) -> Optional[str]:
     parts = relative_path.parts
-    if len(parts) < 5 or Path(*parts[:3]) != PROCESSED_PREFIX:
+    if len(parts) < 4 or Path(*parts[:2]) != PROCESSED_PREFIX:
         return None
-    folder = parts[3]
+    folder = parts[2]
     suffix = relative_path.suffix.lower()
     if folder == "tweets" and suffix == ".json":
         return "tweet"

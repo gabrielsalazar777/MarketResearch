@@ -24,7 +24,7 @@ def write_log(path: Path, results: list[dict]) -> None:
 def test_processed_paths_from_log_returns_only_successful_processed_artifacts(tmp_path: Path):
     module = load_module()
     repo_dir = tmp_path
-    base_dir = repo_dir / "research-memory"
+    base_dir = repo_dir
     processed = base_dir / "data" / "processed" / "tweets" / "sample.json"
     processed.parent.mkdir(parents=True)
     processed.write_text("[]", encoding="utf-8")
@@ -51,9 +51,9 @@ def test_processed_paths_from_log_returns_only_successful_processed_artifacts(tm
 def test_processed_paths_from_log_rejects_non_processed_destination(tmp_path: Path):
     module = load_module()
     repo_dir = tmp_path
-    base_dir = repo_dir / "research-memory"
+    base_dir = repo_dir
     outside = base_dir / "README.md"
-    outside.parent.mkdir(parents=True)
+    outside.parent.mkdir(parents=True, exist_ok=True)
     outside.write_text("hello", encoding="utf-8")
     log_path = base_dir / "data" / "logs" / "ingest.json"
     write_log(
@@ -73,7 +73,7 @@ def test_processed_paths_from_log_rejects_non_processed_destination(tmp_path: Pa
 def test_untracked_processed_paths_returns_git_reported_processed_files(tmp_path: Path):
     module = load_module()
     repo_dir = tmp_path
-    base_dir = repo_dir / "research-memory"
+    base_dir = repo_dir
     processed = base_dir / "data" / "processed" / "tweets" / "local.json"
     second = base_dir / "data" / "processed" / "tweets" / "second.tmp"
     outside = base_dir / "README.md"

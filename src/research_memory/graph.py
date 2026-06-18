@@ -706,7 +706,7 @@ def ensure_age_session(conn: Connection) -> None:
         except Exception as exc:
             raise RuntimeError(
                 "Apache AGE is unavailable. Rebuild the DB container with "
-                "`docker compose up -d --build` from research-memory."
+                "`docker compose up -d --build` from the repository root."
             ) from exc
 
 

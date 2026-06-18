@@ -39,7 +39,7 @@ from .graph import (
     sync_age_graph,
     theme_members,
 )
-from .inbox import ensure_inbox_dirs, ingest_inbox
+from .inbox import ensure_inbox_dirs, ensure_personal_inbox_dirs, ingest_inbox, ingest_personal_inbox
 from .language import LANGUAGE_BUCKETS, TRANSLATABLE_LANGUAGE_BUCKETS
 from .migrations import apply_migrations, migration_files
 from .parsers import is_x_article_markdown_file
@@ -127,7 +127,7 @@ def ensure_query_schema_current() -> None:
 def query_schema_hint(pending: Optional[List[str]] = None) -> str:
     lines = [
         "Database schema is behind the current research-memory code.",
-        "Run `research-memory migrate` from the research-memory directory, then retry.",
+        "Run `research-memory migrate` from the repository root, then retry.",
     ]
     if pending:
         preview = ", ".join(pending[:5])
@@ -515,14 +515,20 @@ def cmd_mark_quality(args: argparse.Namespace) -> int:
 def cmd_init_dirs(args: argparse.Namespace) -> int:
     base_dir = Path(args.base_dir)
     ensure_inbox_dirs(base_dir)
+    ensure_personal_inbox_dirs(base_dir)
     print(f"Ready: {base_dir / 'inbox' / 'tweets'}")
     print(f"Ready: {base_dir / 'inbox' / 'articles'}")
     print(f"Ready: {base_dir / 'inbox' / 'pdfs'}")
     print(f"Ready: {base_dir / 'inbox' / 'newsletters'}")
+    print(f"Ready personal: {base_dir / 'inbox' / 'personal' / 'tweets'}")
+    print(f"Ready personal: {base_dir / 'inbox' / 'personal' / 'articles'}")
+    print(f"Ready personal: {base_dir / 'inbox' / 'personal' / 'pdfs'}")
+    print(f"Ready personal: {base_dir / 'inbox' / 'personal' / 'newsletters'}")
     print(f"Processed files: {base_dir / 'data' / 'processed' / 'tweets'}")
     print(f"Processed files: {base_dir / 'data' / 'processed' / 'articles'}")
     print(f"Processed files: {base_dir / 'data' / 'processed' / 'pdfs'}")
     print(f"Processed files: {base_dir / 'data' / 'processed' / 'newsletters'}")
+    print(f"Personal processed files: {base_dir / 'data' / 'processed' / 'personal'}")
     print(f"Failed files: {base_dir / 'data' / 'failed' / 'tweets'}")
     print(f"Failed files: {base_dir / 'data' / 'failed' / 'articles'}")
     print(f"Failed files: {base_dir / 'data' / 'failed' / 'pdfs'}")
@@ -559,6 +565,60 @@ def cmd_ingest_inbox(args: argparse.Namespace) -> int:
             )
             print(f"Drop PDFs into {base_dir / 'inbox' / 'pdfs'}")
             print(f"Drop newsletter .eml files into {base_dir / 'inbox' / 'newsletters'}")
+        for item in result.results:
+            print(f"- {item.status}: {item.source_path} -> {item.destination_path}")
+            if item.status.startswith("processed"):
+                print(
+                    "  "
+                    f"documents={item.documents_seen}, inserted={item.documents_inserted}, "
+                    f"updated={item.documents_updated}, mentions={item.mentions_created}, "
+                    f"entities={item.entities_seen}"
+                )
+                if item.sanitized:
+                    print(
+                        "  "
+                        f"sanitized_email=replacements:{item.sanitize_email_replacements}, "
+                        f"url_tracking_removed:{item.sanitize_url_replacements}, "
+                        f"headers_dropped:{item.sanitize_dropped_headers}"
+                    )
+            elif item.error:
+                print(f"  error={item.error}")
+        candidates = article_link_candidates_from_results(result.results)
+        if candidates and not args.hide_article_candidates:
+            print("")
+            print_article_link_candidates(candidates)
+    return 1 if result.files_failed else 0
+
+
+def cmd_ingest_personal_inbox(args: argparse.Namespace) -> int:
+    if not args.skip_migrate:
+        apply_migrations()
+    base_dir = Path(args.base_dir)
+    with connect() as conn:
+        result = ingest_personal_inbox(conn, base_dir)
+    payload = {
+        "files_seen": result.files_seen,
+        "files_succeeded": result.files_succeeded,
+        "files_failed": result.files_failed,
+        "results": [item.__dict__ for item in result.results],
+    }
+    if args.json:
+        print_json(payload)
+    else:
+        print(
+            "Personal inbox ingestion complete: "
+            f"{result.files_succeeded} processed, {result.files_failed} failed, "
+            f"{result.files_seen} seen."
+        )
+        print(f"Log: {result.log_path}")
+        if result.files_seen == 0:
+            print(f"Drop personal tweet JSON files into {base_dir / 'inbox' / 'personal' / 'tweets'}")
+            print(
+                "Drop personal Markdown articles or X Article export JSON files into "
+                f"{base_dir / 'inbox' / 'personal' / 'articles'}"
+            )
+            print(f"Drop personal PDFs into {base_dir / 'inbox' / 'personal' / 'pdfs'}")
+            print(f"Drop personal newsletter .eml files into {base_dir / 'inbox' / 'personal' / 'newsletters'}")
         for item in result.results:
             print(f"- {item.status}: {item.source_path} -> {item.destination_path}")
             if item.status.startswith("processed"):
@@ -1440,6 +1500,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     inbox.add_argument("--json", action="store_true", help="Print JSON output.")
     inbox.set_defaults(func=cmd_ingest_inbox)
+
+    personal_inbox = sub.add_parser(
+        "ingest-personal-inbox",
+        help="Ingest local-only files from inbox/personal into data/processed/personal.",
+    )
+    personal_inbox.add_argument(
+        "--base-dir",
+        default=".",
+        help="Research-memory project directory. Defaults to current directory.",
+    )
+    personal_inbox.add_argument(
+        "--skip-migrate",
+        action="store_true",
+        help="Do not apply migrations before ingesting.",
+    )
+    personal_inbox.add_argument(
+        "--hide-article-candidates",
+        action="store_true",
+        help="Do not print X Article candidate links from this ingest run.",
+    )
+    personal_inbox.add_argument("--json", action="store_true", help="Print JSON output.")
+    personal_inbox.set_defaults(func=cmd_ingest_personal_inbox)
 
     article_candidates = sub.add_parser(
         "article-candidates-from-log",

@@ -16,7 +16,7 @@ def load_module():
 def test_theme_pack_repo_path_accepts_shared_theme_json(tmp_path: Path):
     module = load_module()
     repo_dir = tmp_path
-    base_dir = repo_dir / "research-memory"
+    base_dir = repo_dir
     pack = base_dir / "shared" / "themes" / "theme-pack.json"
     pack.parent.mkdir(parents=True)
     pack.write_text("{}", encoding="utf-8")
@@ -33,9 +33,9 @@ def test_theme_pack_repo_path_accepts_shared_theme_json(tmp_path: Path):
 def test_theme_pack_repo_path_rejects_non_theme_path(tmp_path: Path):
     module = load_module()
     repo_dir = tmp_path
-    base_dir = repo_dir / "research-memory"
+    base_dir = repo_dir
     outside = base_dir / "README.md"
-    outside.parent.mkdir(parents=True)
+    outside.parent.mkdir(parents=True, exist_ok=True)
     outside.write_text("hello", encoding="utf-8")
 
     with pytest.raises(ValueError, match="non-theme-pack path"):
@@ -45,7 +45,7 @@ def test_theme_pack_repo_path_rejects_non_theme_path(tmp_path: Path):
 def test_theme_pack_repo_path_rejects_other_shared_theme_json(tmp_path: Path):
     module = load_module()
     repo_dir = tmp_path
-    base_dir = repo_dir / "research-memory"
+    base_dir = repo_dir
     pack = base_dir / "shared" / "themes" / "other-pack.json"
     pack.parent.mkdir(parents=True)
     pack.write_text("{}", encoding="utf-8")

@@ -72,6 +72,20 @@ def ensure_inbox_dirs(base_dir: Path) -> None:
     (base_dir / "data" / "logs").mkdir(parents=True, exist_ok=True)
 
 
+def ensure_personal_inbox_dirs(base_dir: Path) -> None:
+    for folder in ("tweets", "articles", "pdfs", "newsletters"):
+        (base_dir / "inbox" / "personal" / folder).mkdir(parents=True, exist_ok=True)
+        (base_dir / "data" / "processed" / "personal" / folder).mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+        (base_dir / "data" / "failed" / "personal" / folder).mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+    (base_dir / "data" / "logs").mkdir(parents=True, exist_ok=True)
+
+
 def unique_destination(folder: Path, source: Path, stamp: str) -> Path:
     candidate = folder / f"{stamp}-{source.name}"
     if not candidate.exists():
@@ -181,21 +195,23 @@ def process_regular_file(
     return ingestion, destination, {}
 
 
-def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
-    """Ingest all supported files in inbox/ and move them by outcome."""
-    ensure_inbox_dirs(base_dir)
-    tweet_inbox_dir = base_dir / "inbox" / "tweets"
-    article_inbox_dir = base_dir / "inbox" / "articles"
-    pdf_inbox_dir = base_dir / "inbox" / "pdfs"
-    newsletter_inbox_dir = base_dir / "inbox" / "newsletters"
-    logs_dir = base_dir / "data" / "logs"
+def inbox_file_specs(
+    *,
+    inbox_root: Path,
+    processed_root: Path,
+    failed_root: Path,
+) -> list[tuple[Path, str, Path, Path, Optional[Callable[[Connection, Path], IngestionResult]]]]:
+    tweet_inbox_dir = inbox_root / "tweets"
+    article_inbox_dir = inbox_root / "articles"
+    pdf_inbox_dir = inbox_root / "pdfs"
+    newsletter_inbox_dir = inbox_root / "newsletters"
     files = []
     files.extend(
         (
             source,
             "tweet",
-            base_dir / "data" / "processed" / "tweets",
-            base_dir / "data" / "failed" / "tweets",
+            processed_root / "tweets",
+            failed_root / "tweets",
             ingest_tweet_file,
         )
         for source in sorted(tweet_inbox_dir.glob("*.json"))
@@ -204,8 +220,8 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
         (
             source,
             source_kind,
-            base_dir / "data" / "processed" / "articles",
-            base_dir / "data" / "failed" / "articles",
+            processed_root / "articles",
+            failed_root / "articles",
             ingest_func,
         )
         for source in sorted(article_inbox_dir.glob("*.md"))
@@ -215,8 +231,8 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
         (
             source,
             source_kind,
-            base_dir / "data" / "processed" / "articles",
-            base_dir / "data" / "failed" / "articles",
+            processed_root / "articles",
+            failed_root / "articles",
             ingest_func,
         )
         for source in sorted(article_inbox_dir.glob("*.markdown"))
@@ -226,8 +242,8 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
         (
             source,
             "x_article",
-            base_dir / "data" / "processed" / "articles",
-            base_dir / "data" / "failed" / "articles",
+            processed_root / "articles",
+            failed_root / "articles",
             None,
         )
         for source in sorted(article_inbox_dir.glob("*.json"))
@@ -236,8 +252,8 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
         (
             source,
             "pdf",
-            base_dir / "data" / "processed" / "pdfs",
-            base_dir / "data" / "failed" / "pdfs",
+            processed_root / "pdfs",
+            failed_root / "pdfs",
             ingest_pdf_file,
         )
         for source in sorted(pdf_inbox_dir.glob("*.pdf"))
@@ -246,12 +262,22 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
         (
             source,
             "newsletter_email",
-            base_dir / "data" / "processed" / "newsletters",
-            base_dir / "data" / "failed" / "newsletters",
+            processed_root / "newsletters",
+            failed_root / "newsletters",
             None,
         )
         for source in sorted(newsletter_inbox_dir.glob("*.eml"))
     )
+    return files
+
+
+def ingest_file_specs(
+    conn: Connection,
+    *,
+    files: list[tuple[Path, str, Path, Path, Optional[Callable[[Connection, Path], IngestionResult]]]],
+    logs_dir: Path,
+    log_prefix: str,
+) -> InboxIngestionResult:
     results: List[InboxFileResult] = []
     run_stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
 
@@ -323,7 +349,7 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
         files_seen=len(files),
         files_succeeded=succeeded,
         files_failed=failed,
-        log_path=str(logs_dir / f"ingest-inbox-{run_stamp}.json"),
+        log_path=str(logs_dir / f"{log_prefix}-{run_stamp}.json"),
         results=results,
     )
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -332,3 +358,33 @@ def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
         encoding="utf-8",
     )
     return result
+
+
+def ingest_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
+    """Ingest all supported files in shared inbox/ and move them by outcome."""
+    ensure_inbox_dirs(base_dir)
+    return ingest_file_specs(
+        conn,
+        files=inbox_file_specs(
+            inbox_root=base_dir / "inbox",
+            processed_root=base_dir / "data" / "processed",
+            failed_root=base_dir / "data" / "failed",
+        ),
+        logs_dir=base_dir / "data" / "logs",
+        log_prefix="ingest-inbox",
+    )
+
+
+def ingest_personal_inbox(conn: Connection, base_dir: Path) -> InboxIngestionResult:
+    """Ingest local-only personal evidence without entering shared processed folders."""
+    ensure_personal_inbox_dirs(base_dir)
+    return ingest_file_specs(
+        conn,
+        files=inbox_file_specs(
+            inbox_root=base_dir / "inbox" / "personal",
+            processed_root=base_dir / "data" / "processed" / "personal",
+            failed_root=base_dir / "data" / "failed" / "personal",
+        ),
+        logs_dir=base_dir / "data" / "logs",
+        log_prefix="ingest-personal-inbox",
+    )
